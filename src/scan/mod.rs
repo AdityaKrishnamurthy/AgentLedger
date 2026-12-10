@@ -1,0 +1,283 @@
+//! Reads every agent's local history into `Session`s.
+//!
+//! File-based logs (Claude Code, Codex, Gemini CLI) are parsed in parallel and
+//! remembered by size and modified time, so a second launch only re-reads the
+//! files that changed. Database-backed tools (OpenCode, Antigravity) are small
+//! and are queried directly each time.
+
+pub mod antigravity;
+pub mod claude;
+pub mod codex;
+pub mod gemini;
+pub mod opencode;
+
+use crate::model::{Provider, Session};
+use crate::pricing::Pricing;
+use crate::store;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    pub size: u64,
+    pub mtime: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Claude,
+    Codex,
+    Gemini,
+}
+
+pub struct Job {
+    /// The main log file; also the cache key.
+    pub key: PathBuf,
+    /// Every log that belongs to the session (Claude subagents live beside it).
+    pub files: Vec<PathBuf>,
+    pub stamp: Stamp,
+    pub kind: Kind,
+}
+
+pub struct ScanResult {
+    pub sessions: Vec<Session>,
+    pub pricing: Pricing,
+    pub millis: u64,
+    pub parsed: usize,
+    pub cached: usize,
+    pub notes: Vec<String>,
+}
+
+pub fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn stamp_of(files: &[PathBuf]) -> Stamp {
+    let mut st = Stamp { size: 0, mtime: 0 };
+    for f in files {
+        if let Ok(m) = fs::metadata(f) {
+            st.size += m.len();
+            if let Ok(t) = m.modified() {
+                st.mtime = st.mtime.max(crate::time::system_time(t));
+            }
+        }
+    }
+    st
+}
+
+pub fn file_size(p: &Path) -> u64 {
+    fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
+pub fn dir_size(p: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(p) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(_) => e.metadata().map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Every file under `dir` (recursively) whose name ends with `ext`.
+pub fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => walk(&p, ext, out),
+            Ok(_) if p.to_string_lossy().ends_with(ext) => out.push(p),
+            _ => {}
+        }
+    }
+}
+
+/// Calls `f` with each line of a file. One buffer is reused for the whole
+/// file, so even multi-megabyte lines cost a single allocation.
+pub fn for_each_line(path: &Path, mut f: impl FnMut(&str)) {
+    let Ok(file) = fs::File::open(path) else { return };
+    let mut r = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Ok(s) = std::str::from_utf8(&buf) {
+                    let s = s.trim_end();
+                    if !s.is_empty() {
+                        f(s);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A tiny scoped thread pool: runs `f` over `items` on up to 8 threads and
+/// returns results in input order.
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(items.len())
+        .max(1);
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let r = f(&items[i]);
+                *slots[i].lock().unwrap() = Some(r);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("every job ran"))
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct CacheFile {
+    version: u32,
+    entries: Vec<CacheEntry>,
+}
+
+#[derive(Deserialize)]
+struct CacheEntry {
+    key: String,
+    stamp: Stamp,
+    session: Option<Session>,
+}
+
+#[derive(Serialize)]
+struct CacheFileOut<'a> {
+    version: u32,
+    entries: Vec<CacheEntryOut<'a>>,
+}
+
+#[derive(Serialize)]
+struct CacheEntryOut<'a> {
+    key: &'a str,
+    stamp: Stamp,
+    session: Option<&'a Session>,
+}
+
+const CACHE_VERSION: u32 = 1;
+
+pub fn scan_all() -> ScanResult {
+    let started = Instant::now();
+    let home = home();
+    let mut notes = Vec::new();
+
+    let mut jobs = Vec::new();
+    claude::jobs(&home, &mut jobs);
+    codex::jobs(&home, &mut jobs);
+    gemini::jobs(&home, &mut jobs);
+
+    let mut cached: HashMap<String, CacheEntry> = store::read_json::<CacheFile>("cache.json")
+        .filter(|c| c.version == CACHE_VERSION)
+        .map(|c| c.entries.into_iter().map(|e| (e.key.clone(), e)).collect())
+        .unwrap_or_default();
+
+    let mut sessions: Vec<Session> = Vec::new();
+    // (cache key, stamp, index into `sessions`)
+    let mut keys: Vec<(String, Stamp, Option<usize>)> = Vec::new();
+    let mut todo: Vec<Job> = Vec::new();
+    for job in jobs {
+        let key = job.key.to_string_lossy().into_owned();
+        match cached.remove(&key) {
+            Some(e) if e.stamp == job.stamp => {
+                let idx = e.session.map(|s| {
+                    sessions.push(s);
+                    sessions.len() - 1
+                });
+                keys.push((key, job.stamp, idx));
+            }
+            _ => todo.push(job),
+        }
+    }
+    drop(cached);
+    let from_cache = keys.len();
+
+    // Biggest files first so no thread is left with the one huge log at the end.
+    todo.sort_by_key(|j| std::cmp::Reverse(j.stamp.size));
+    let parsed = par_map(&todo, |job| match job.kind {
+        Kind::Claude => claude::parse(job),
+        Kind::Codex => codex::parse(job),
+        Kind::Gemini => gemini::parse(job),
+    });
+    for (job, s) in todo.iter().zip(parsed) {
+        let idx = s.map(|s| {
+            sessions.push(s);
+            sessions.len() - 1
+        });
+        keys.push((job.key.to_string_lossy().into_owned(), job.stamp, idx));
+    }
+
+    let out = CacheFileOut {
+        version: CACHE_VERSION,
+        entries: keys
+            .iter()
+            .map(|(k, st, i)| CacheEntryOut {
+                key: k,
+                stamp: *st,
+                session: i.map(|i| &sessions[i]),
+            })
+            .collect(),
+    };
+    store::write_json("cache.json", &out);
+    drop(out);
+    drop(keys);
+
+    match opencode::scan(&home) {
+        Ok(v) => sessions.extend(v),
+        Err(e) => notes.push(format!("OpenCode: {e}")),
+    }
+    antigravity::scan(&home, &mut sessions, &mut notes);
+    codex::apply_titles(&home, &mut sessions);
+
+    let models: BTreeSet<&str> = sessions
+        .iter()
+        .flat_map(|s| s.buckets.iter().map(|b| b.model.as_str()))
+        .collect();
+    let pricing = Pricing::load(&home, &models);
+    drop(models);
+    for s in &mut sessions {
+        for b in &mut s.buckets {
+            b.cost = b
+                .reported_cost
+                .or_else(|| pricing.cost(&b.model, &b.usage));
+        }
+    }
+
+    sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+    let found: BTreeSet<Provider> = sessions.iter().map(|s| s.provider).collect();
+    if found.is_empty() {
+        notes.push("No agent history found in this Windows profile.".to_string());
+    }
+
+    ScanResult {
+        sessions,
+        pricing,
+        millis: started.elapsed().as_millis() as u64,
+        parsed: todo.len(),
+        cached: from_cache,
+        notes,
+    }
+}

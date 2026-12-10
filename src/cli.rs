@@ -1,0 +1,79 @@
+//! `agent-ledger --json [--range 3m | --from YYYY-MM-DD --to YYYY-MM-DD]`
+//! prints the same numbers the window shows, for scripts and checks.
+
+use crate::derive::{bounds, derive, Filter, RangeKind, SortKey};
+use crate::model::folder_name;
+use crate::scan::scan_all;
+use crate::time::{fmt_ymd, parse_ymd, today};
+use serde_json::json;
+
+const HELP: &str = "Agent Ledger: sessions, tokens and API-price estimates for local AI coding agents.
+
+Usage:
+  agent-ledger                      open the window
+  agent-ledger --json [options]     print a JSON summary and exit
+
+Options:
+  --range 1m|2m|3m|6m|1y|all        date range (default 3m)
+  --from YYYY-MM-DD --to YYYY-MM-DD custom range
+";
+
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+pub fn run(args: &[String]) {
+    attach_console();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{HELP}");
+        return;
+    }
+    let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1));
+    let mut kind = value("--range").and_then(|r| RangeKind::parse(r)).unwrap_or(RangeKind::M3);
+    let t = today();
+    let mut custom = (t - 29, t);
+    if let (Some(a), Some(b)) = (value("--from").and_then(|s| parse_ymd(s)), value("--to").and_then(|s| parse_ymd(s))) {
+        kind = RangeKind::Custom;
+        custom = (a, b);
+    }
+
+    let scan = scan_all();
+    let (from, to) = bounds(kind, custom, t, &scan.sessions);
+    let d = derive(
+        &scan.sessions,
+        &Filter { from, to, provider: None, client: None, query: "", sort: SortKey::Tokens, desc: true },
+    );
+    let out = json!({
+        "range": { "kind": kind.label(), "from": fmt_ymd(from), "to": fmt_ymd(to) },
+        "scan": { "millis": scan.millis, "parsed_files": scan.parsed, "cached_files": scan.cached, "notes": scan.notes, "price_sources": scan.pricing.sources },
+        "totals": {
+            "sessions": d.rows.len(),
+            "tokens": d.total.total(),
+            "input": d.total.input,
+            "output": d.total.output,
+            "cache_read": d.total.cache_read,
+            "cache_write": d.total.cache_write + d.total.cache_write_1h,
+            "cost_usd": (d.cost * 100.0).round() / 100.0,
+            "unpriced_tokens": d.unpriced_tokens,
+            "bytes": d.bytes,
+            "active_days": d.active_days,
+        },
+        "agents": crate::model::Provider::ALL.iter().filter(|p| d.providers[p.index()].sessions > 0).map(|p| {
+            let a = d.providers[p.index()];
+            json!({ "agent": p.label(), "sessions": a.sessions, "tokens": a.usage.total(), "cost_usd": (a.cost * 100.0).round() / 100.0 })
+        }).collect::<Vec<_>>(),
+        "clients": d.clients.iter().map(|(c, n)| json!({ "client": c, "sessions": n })).collect::<Vec<_>>(),
+        "models": d.models.iter().map(|m| json!({
+            "model": m.model, "agent": m.provider.label(), "tokens": m.usage.total(),
+            "cost_usd": if m.priced { Some((m.cost * 100.0).round() / 100.0) } else { None },
+        })).collect::<Vec<_>>(),
+        "folders": d.folders.iter().take(50).map(|f| json!({
+            "folder": f.path, "name": folder_name(&f.path), "sessions": f.rows.len(),
+            "tokens": f.usage.total(), "cost_usd": (f.cost * 100.0).round() / 100.0, "bytes": f.bytes,
+        })).collect::<Vec<_>>(),
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+}
