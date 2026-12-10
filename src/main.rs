@@ -16,7 +16,7 @@ mod ui;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().skip(1).any(|a| a == "--json" || a == "--help" || a == "-h") {
+    if args.iter().skip(1).any(|a| a == "--json" || a == "--card" || a == "--help" || a == "-h") {
         cli::run(&args);
     } else {
         ui::run();

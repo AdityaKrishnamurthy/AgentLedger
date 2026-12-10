@@ -12,6 +12,8 @@ const HELP: &str = "Agent Ledger: sessions, tokens and API-price estimates for l
 Usage:
   agent-ledger                      open the window
   agent-ledger --json [options]     print a JSON summary and exit
+  agent-ledger --card FILE.png [options]
+                                    save the shareable usage card and exit
 
 Options:
   --range 1m|2m|3m|6m|1y|all        date range (default 3m)
@@ -46,6 +48,14 @@ pub fn run(args: &[String]) {
         &scan.sessions,
         &Filter { from, to, provider: None, client: None, query: "", sort: SortKey::Tokens, desc: true },
     );
+    if let Some(path) = value("--card") {
+        let card = crate::export::card_from(&d, "All agents".to_string(), None);
+        match crate::export::save(std::path::Path::new(path), &card, None) {
+            Ok(()) => println!("Saved {path}"),
+            Err(e) => eprintln!("Couldn't save {path}: {e}"),
+        }
+        return;
+    }
     let out = json!({
         "range": { "kind": kind.label(), "from": fmt_ymd(from), "to": fmt_ymd(to) },
         "scan": { "millis": scan.millis, "parsed_files": scan.parsed, "cached_files": scan.cached, "notes": scan.notes, "price_sources": scan.pricing.sources },
