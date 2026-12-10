@@ -75,15 +75,20 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
                 let source = text(r.get_ref(6)?);
                 let client = if source.contains("CLI") { "Antigravity CLI" } else { client };
 
+                // The IDE and the CLI share conversation ids, and either one's
+                // folder can hold the files, so look in all of them.
                 let mut bytes = 0;
-                for f in [
-                    base.join("conversations").join(format!("{id}.db")),
-                    base.join("conversations").join(format!("{id}.db-wal")),
-                    base.join("annotations").join(format!("{id}.pbtxt")),
-                ] {
-                    bytes += file_size(&f);
+                for (d, _) in HOMES {
+                    let b = home.join(".gemini").join(d);
+                    for f in [
+                        b.join("conversations").join(format!("{id}.db")),
+                        b.join("conversations").join(format!("{id}.db-wal")),
+                        b.join("annotations").join(format!("{id}.pbtxt")),
+                    ] {
+                        bytes += file_size(&f);
+                    }
+                    bytes += dir_size(&b.join("brain").join(&id));
                 }
-                bytes += dir_size(&base.join("brain").join(&id));
 
                 let name = if !title.trim().is_empty() {
                     clean_title(&title, 140)
