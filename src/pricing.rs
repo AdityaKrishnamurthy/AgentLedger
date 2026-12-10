@@ -192,7 +192,7 @@ impl Pricing {
                         },
                     );
                 }
-                p.sources.push("LiteLLM (cached by T3 Code)");
+                p.sources.push("LiteLLM via T3");
             }
         }
         p

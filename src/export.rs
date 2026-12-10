@@ -1,0 +1,278 @@
+//! The shareable usage card: a 1200x630 PNG (the size social sites preview),
+//! also placed on the clipboard. Drawn strip by strip like the window and
+//! streamed straight into the PNG encoder, so exporting stays light too.
+
+use crate::canvas::{alpha, font, Canvas, R, CENTER, LEFT, RIGHT, UI_FACE};
+use crate::fmt;
+use crate::model::Provider;
+use crate::ui::{ACCENT, BG, DIM, FAINT, GOOD, LINE, TEXT};
+use std::io::Write;
+use std::path::Path;
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
+
+pub struct Card {
+    pub range: String,
+    pub scope: String,
+    pub tokens: u64,
+    pub cost: f64,
+    pub sessions: usize,
+    pub folders: usize,
+    pub active_days: u32,
+    pub agents: Vec<(Provider, u64, f64)>,
+    pub models: Vec<(String, u64)>,
+    pub bars: Vec<[u64; 5]>,
+}
+
+pub fn card_from(d: &crate::derive::Derived, scope: String, only: Option<Provider>) -> Card {
+    Card {
+        range: format!("{} – {}", crate::time::fmt_day(d.from), crate::time::fmt_day(d.to)),
+        scope,
+        tokens: d.total.total(),
+        cost: d.cost,
+        sessions: d.rows.len(),
+        folders: d.folders.len(),
+        active_days: d.active_days,
+        agents: Provider::ALL
+            .iter()
+            .filter(|p| d.providers[p.index()].usage.total() > 0 && only.is_none_or(|x| x == **p))
+            .map(|p| (*p, d.providers[p.index()].usage.total(), d.providers[p.index()].cost))
+            .collect(),
+        models: d.models.iter().take(3).map(|m| (m.model.clone(), m.usage.total())).collect(),
+        bars: d.bars.iter().map(|b| b.tokens).collect(),
+    }
+}
+
+pub const W: i32 = 1200;
+pub const H: i32 = 630;
+
+struct Fonts {
+    hero: HFONT,
+    unit: HFONT,
+    lead: HFONT,
+    lead_sb: HFONT,
+    stat: HFONT,
+    name: HFONT,
+    body: HFONT,
+    small: HFONT,
+    cap: HFONT,
+}
+
+impl Fonts {
+    fn new() -> Fonts {
+        Fonts {
+            hero: font(104.0, 600, UI_FACE),
+            unit: font(32.0, 400, UI_FACE),
+            lead: font(28.0, 400, UI_FACE),
+            lead_sb: font(28.0, 600, UI_FACE),
+            stat: font(30.0, 600, UI_FACE),
+            name: font(20.0, 600, UI_FACE),
+            body: font(18.0, 400, UI_FACE),
+            small: font(15.0, 400, UI_FACE),
+            cap: font(13.0, 600, UI_FACE),
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in [self.hero, self.unit, self.lead, self.lead_sb, self.stat, self.name, self.body, self.small, self.cap] {
+            unsafe {
+                DeleteObject(f);
+            }
+        }
+    }
+}
+
+fn draw(c: &mut Canvas, f: &Fonts, card: &Card) {
+    c.fill(R::new(0, 0, W, H), BG);
+    // Soft glows in the leading agent's colour and the accent.
+    let lead = card.agents.iter().max_by_key(|a| a.1).map_or(ACCENT, |a| a.0.color());
+    c.glow(W - 120, 0, 560, lead, 0.26);
+    c.glow(40, H + 40, 440, ACCENT, 0.16);
+
+    // Brand row.
+    let m = R::new(56, 44, 38, 38);
+    c.rrect(m, 10.0, 0xFF1F2430);
+    for (i, (hh, col)) in [(11, Provider::GeminiCli.color()), (19, Provider::Codex.color()), (26, Provider::ClaudeCode.color())]
+        .iter()
+        .enumerate()
+    {
+        let x = m.x + 8 + i as i32 * 8;
+        c.rrect(R::new(x, m.bottom() - 6 - hh, 6, *hh), 2.0, *col);
+    }
+    c.text("Agent Ledger", R::new(106, 44, 300, 38), f.name, TEXT, LEFT);
+    c.text(&format!("{} · {}", card.scope, card.range), R::new(560, 44, W - 616, 38), f.body, DIM, RIGHT);
+
+    // Headline.
+    let hero = fmt::tokens(card.tokens);
+    let hw = c.measure(&hero, f.hero);
+    c.text(&hero, R::new(50, 108, hw + 10, 130), f.hero, TEXT, LEFT);
+    c.text("tokens", R::new(50 + hw + 18, 172, 200, 46), f.unit, DIM, LEFT);
+    let lw = c.measure("≈ ", f.lead);
+    let cost = fmt::cost(card.cost);
+    let cw = c.measure(&cost, f.lead_sb);
+    c.text("≈ ", R::new(56, 238, lw + 2, 40), f.lead, DIM, LEFT);
+    c.text(&cost, R::new(56 + lw, 238, cw + 4, 40), f.lead_sb, GOOD, LEFT);
+    c.text("at API list prices", R::new(56 + lw + cw + 10, 238, 400, 40), f.lead, DIM, LEFT);
+
+    // Stats.
+    let avg = if card.active_days > 0 { card.tokens / card.active_days as u64 } else { 0 };
+    let stats = [
+        (fmt::group(card.sessions as u64), "sessions"),
+        (fmt::group(card.folders as u64), "folders"),
+        (card.active_days.to_string(), "active days"),
+        (fmt::tokens(avg), "per active day"),
+    ];
+    for (i, (v, l)) in stats.iter().enumerate() {
+        let x = 56 + i as i32 * 148;
+        c.text(v, R::new(x, 306, 140, 40), f.stat, TEXT, LEFT);
+        c.text(l, R::new(x, 346, 140, 22), f.small, FAINT, LEFT);
+    }
+
+    // By agent.
+    let rx = 700;
+    let rw = W - 56 - rx;
+    c.text("BY AGENT", R::new(rx, 112, rw, 18), f.cap, FAINT, LEFT);
+    let total: u64 = card.agents.iter().map(|a| a.1).sum::<u64>().max(1);
+    let mut y = 136;
+    for (p, t, cost) in card.agents.iter().take(4) {
+        c.circle(rx + 6, y + 14, 6, p.color());
+        c.text(p.label(), R::new(rx + 22, y, 220, 28), f.body, TEXT, LEFT);
+        c.text(&format!("{} · {}", fmt::tokens(*t), fmt::cost(*cost)), R::new(rx + 200, y, rw - 200, 28), f.body, DIM, RIGHT);
+        c.rrect(R::new(rx, y + 34, rw, 6), 3.0, alpha(LINE, 255));
+        let fw = ((*t as f64 / total as f64) * rw as f64).round().max(6.0) as i32;
+        c.rrect(R::new(rx, y + 34, fw, 6), 3.0, p.color());
+        y += 58;
+    }
+    if card.agents.is_empty() {
+        c.text("No token activity in this range", R::new(rx, y, rw, 28), f.body, FAINT, LEFT);
+        y += 40;
+    }
+    if !card.models.is_empty() && y < 350 {
+        c.text("TOP MODELS", R::new(rx, y + 6, rw, 18), f.cap, FAINT, LEFT);
+        y += 30;
+        for (m, t) in card.models.iter().take(((396 - y) / 24).max(0) as usize) {
+            c.text(m, R::new(rx, y, rw - 110, 24), f.small, DIM, LEFT);
+            c.text(&fmt::tokens(*t), R::new(rx + rw - 110, y, 110, 24), f.small, FAINT, RIGHT);
+            y += 24;
+        }
+    }
+
+    // Activity.
+    let plot = R::new(56, 410, W - 112, 140);
+    c.fill(R::new(plot.x, plot.bottom(), plot.w, 1), LINE);
+    let max = card.bars.iter().map(|b| b.iter().sum::<u64>()).max().unwrap_or(0);
+    if max > 0 {
+        let n = card.bars.len() as f32;
+        let slot = plot.w as f32 / n;
+        let bw = ((slot * 0.66).round() as i32).clamp(2, 26);
+        for (i, b) in card.bars.iter().enumerate() {
+            let t: u64 = b.iter().sum();
+            if t == 0 {
+                continue;
+            }
+            let x = plot.x + (i as f32 * slot + (slot - bw as f32) / 2.0) as i32;
+            let full = ((t as f64 / max as f64) * plot.h as f64).round().max(3.0) as i32;
+            let segs: Vec<(u32, u64)> = Provider::ALL.iter().filter(|p| b[p.index()] > 0).map(|p| (p.color(), b[p.index()])).collect();
+            if let Some((col, _)) = segs.last() {
+                c.rrect(R::new(x, plot.bottom() - full, bw, full), (bw as f32 / 2.0).min(4.0), *col);
+            }
+            let mut yb = plot.bottom();
+            for (col, v) in segs.iter().take(segs.len().saturating_sub(1)) {
+                let hseg = ((*v as f64 / t as f64) * full as f64).round().max(1.0) as i32;
+                c.fill(R::new(x, yb - hseg, bw, hseg), *col);
+                yb -= hseg;
+            }
+        }
+    } else {
+        c.text("No activity", plot, f.body, FAINT, CENTER);
+    }
+    let today = crate::time::fmt_day(crate::time::today());
+    c.text(&format!("Estimated from local session logs · {today}"), R::new(56, 570, 700, 24), f.small, FAINT, LEFT);
+    let names: Vec<&str> = card.agents.iter().map(|a| a.0.label()).collect();
+    c.text(&names.join(" · "), R::new(560, 570, W - 616, 24), f.small, FAINT, RIGHT);
+}
+
+/// Writes the PNG; with a window handle, also copies the image to the clipboard.
+pub fn save(path: &Path, card: &Card, clipboard: Option<HWND>) -> Result<(), String> {
+    use windows_sys::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+    use windows_sys::Win32::System::DataExchange::*;
+    use windows_sys::Win32::System::Memory::*;
+
+    let fonts = Fonts::new();
+    let mut c = Canvas::new();
+    let strip = 64;
+    c.ensure(W, strip);
+
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W as u32, H as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
+
+    // A bottom-up 24-bit DIB for the clipboard, filled as rows are drawn.
+    let stride = (W * 3 + 3) & !3;
+    let hdr = std::mem::size_of::<BITMAPINFOHEADER>();
+    let dib_len = hdr + (stride * H) as usize;
+    let hmem = if clipboard.is_some() { unsafe { GlobalAlloc(GMEM_MOVEABLE, dib_len) } } else { std::ptr::null_mut() };
+    let dib = if hmem.is_null() { std::ptr::null_mut() } else { unsafe { GlobalLock(hmem) as *mut u8 } };
+    if !dib.is_null() {
+        let mut bih: BITMAPINFOHEADER = unsafe { std::mem::zeroed() };
+        bih.biSize = hdr as u32;
+        bih.biWidth = W;
+        bih.biHeight = H;
+        bih.biPlanes = 1;
+        bih.biBitCount = 24;
+        bih.biCompression = BI_RGB;
+        bih.biSizeImage = (stride * H) as u32;
+        unsafe { std::ptr::copy_nonoverlapping(&bih as *const _ as *const u8, dib, hdr) };
+    }
+
+    let mut rgb = vec![0u8; (W * 3) as usize];
+    let mut y0 = 0;
+    while y0 < H {
+        let sh = strip.min(H - y0);
+        c.begin(y0, sh);
+        draw(&mut c, &fonts, card);
+        for row in 0..sh {
+            let px = c.row(row);
+            for (i, p) in px.iter().enumerate() {
+                rgb[i * 3] = (p >> 16) as u8;
+                rgb[i * 3 + 1] = (p >> 8) as u8;
+                rgb[i * 3 + 2] = *p as u8;
+            }
+            stream.write_all(&rgb).map_err(|e| e.to_string())?;
+            if !dib.is_null() {
+                let dst_row = (H - 1 - (y0 + row)) as usize;
+                unsafe {
+                    let dst = dib.add(hdr + dst_row * stride as usize);
+                    for (i, p) in px.iter().enumerate() {
+                        *dst.add(i * 3) = *p as u8;
+                        *dst.add(i * 3 + 1) = (p >> 8) as u8;
+                        *dst.add(i * 3 + 2) = (p >> 16) as u8;
+                    }
+                }
+            }
+        }
+        y0 += sh;
+    }
+    stream.finish().map_err(|e| e.to_string())?;
+
+    if !dib.is_null() {
+        unsafe {
+            GlobalUnlock(hmem);
+            if OpenClipboard(clipboard.unwrap_or(std::ptr::null_mut())) != 0 {
+                EmptyClipboard();
+                if SetClipboardData(8, hmem as HANDLE).is_null() {
+                    GlobalFree(hmem);
+                }
+                CloseClipboard();
+            } else {
+                GlobalFree(hmem);
+            }
+        }
+    }
+    Ok(())
+}

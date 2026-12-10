@@ -1,0 +1,372 @@
+//! A tiny software canvas. Shapes are rasterised straight into a 32-bit DIB
+//! with analytic anti-aliasing; text goes through GDI for ClearType.
+//!
+//! The canvas is a horizontal *strip*, not a full frame: a frame is drawn
+//! strip by strip and each strip is blitted to the window. Drawing code uses
+//! window coordinates and never needs to know; the canvas offsets and clips.
+//! This keeps the back buffer near half a megabyte even on 4K screens.
+
+use windows_sys::Win32::Foundation::{RECT, SIZE};
+use windows_sys::Win32::Graphics::Gdi::*;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct R {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl R {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> R {
+        R { x, y, w, h }
+    }
+    pub fn right(&self) -> i32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> i32 {
+        self.y + self.h
+    }
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+    pub fn inset(&self, dx: i32, dy: i32) -> R {
+        R::new(self.x + dx, self.y + dy, (self.w - 2 * dx).max(0), (self.h - 2 * dy).max(0))
+    }
+    pub fn intersect(&self, o: &R) -> R {
+        let x = self.x.max(o.x);
+        let y = self.y.max(o.y);
+        let r = self.right().min(o.right());
+        let b = self.bottom().min(o.bottom());
+        R::new(x, y, (r - x).max(0), (b - y).max(0))
+    }
+    pub fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
+}
+
+pub fn colorref(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
+/// `c` with its alpha replaced (0-255).
+pub fn alpha(c: u32, a: u32) -> u32 {
+    (c & 0x00FF_FFFF) | (a.min(255) << 24)
+}
+
+#[inline]
+fn mix(d: u32, c: u32, a: u32) -> u32 {
+    // a in 0..=256
+    let inv = 256 - a;
+    let rb = (((c & 0x00FF_00FF) * a + (d & 0x00FF_00FF) * inv) >> 8) & 0x00FF_00FF;
+    let g = (((c & 0x0000_FF00) * a + (d & 0x0000_FF00) * inv) >> 8) & 0x0000_FF00;
+    0xFF00_0000 | rb | g
+}
+
+pub struct Canvas {
+    pub dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    px: *mut u32,
+    stride: i32,
+    rows: i32,
+    /// Logical width being drawn (the window width).
+    pub w: i32,
+    /// Window y of the strip's first row.
+    pub oy: i32,
+    /// Strip height.
+    pub sh: i32,
+    clip: R,
+}
+
+impl Canvas {
+    pub fn new() -> Canvas {
+        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+        unsafe {
+            SetBkMode(dc, TRANSPARENT as i32);
+        }
+        Canvas {
+            dc,
+            bmp: std::ptr::null_mut(),
+            old: std::ptr::null_mut(),
+            px: std::ptr::null_mut(),
+            stride: 0,
+            rows: 0,
+            w: 0,
+            oy: 0,
+            sh: 0,
+            clip: R::default(),
+        }
+    }
+
+    /// Makes sure a `w` x `h` strip fits, growing the DIB only when needed.
+    pub fn ensure(&mut self, w: i32, h: i32) {
+        self.w = w;
+        if w <= self.stride && h <= self.rows && !self.bmp.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.bmp.is_null() {
+                SelectObject(self.dc, self.old);
+                DeleteObject(self.bmp);
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w.max(1);
+            bmi.bmiHeader.biHeight = -h.max(1);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let mut bits = std::ptr::null_mut();
+            self.bmp = CreateDIBSection(self.dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            self.px = bits as *mut u32;
+            self.old = SelectObject(self.dc, self.bmp);
+        }
+        self.stride = w.max(1);
+        self.rows = h.max(1);
+    }
+
+    pub fn begin(&mut self, oy: i32, sh: i32) {
+        self.oy = oy;
+        self.sh = sh;
+        self.reset_clip();
+    }
+
+    pub fn strip(&self) -> R {
+        R::new(0, self.oy, self.w, self.sh)
+    }
+
+    pub fn set_clip(&mut self, r: R) {
+        self.clip = r.intersect(&self.strip());
+        unsafe {
+            let rgn = CreateRectRgn(self.clip.x, self.clip.y - self.oy, self.clip.right(), self.clip.bottom() - self.oy);
+            SelectClipRgn(self.dc, rgn);
+            DeleteObject(rgn);
+        }
+    }
+
+    pub fn reset_clip(&mut self) {
+        let s = self.strip();
+        self.set_clip(s);
+    }
+
+    pub fn visible(&self, r: &R) -> bool {
+        !r.intersect(&self.clip).is_empty()
+    }
+
+    #[inline]
+    fn put(&mut self, x: i32, y: i32, c: u32, a: u32) {
+        let i = ((y - self.oy) * self.stride + x) as usize;
+        unsafe {
+            let p = self.px.add(i);
+            *p = if a >= 256 { c | 0xFF00_0000 } else { mix(*p, c, a) };
+        }
+    }
+
+    pub fn fill(&mut self, r: R, c: u32) {
+        let r = r.intersect(&self.clip);
+        if r.is_empty() || self.px.is_null() {
+            return;
+        }
+        unsafe { GdiFlush() };
+        let a = ((c >> 24) * 256 + 127) / 255;
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                self.put(x, y, c, a);
+            }
+        }
+    }
+
+    /// Anti-aliased rounded rectangle.
+    pub fn rrect(&mut self, r: R, radius: f32, c: u32) {
+        let vis = r.intersect(&self.clip);
+        if vis.is_empty() || self.px.is_null() {
+            return;
+        }
+        unsafe { GdiFlush() };
+        let rad = radius.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0).max(0.0);
+        let ca = (c >> 24) as f32 / 255.0;
+        let (l, t) = (r.x as f32 + rad, r.y as f32 + rad);
+        let (rt, b) = (r.right() as f32 - rad, r.bottom() as f32 - rad);
+        let full = ((c >> 24) * 256 + 127) / 255;
+        for y in vis.y..vis.bottom() {
+            let py = y as f32 + 0.5;
+            let dy = if py < t { t - py } else if py > b { py - b } else { 0.0 };
+            if dy == 0.0 {
+                for x in vis.x..vis.right() {
+                    let px = x as f32 + 0.5;
+                    let dx = if px < l { l - px } else if px > rt { px - rt } else { 0.0 };
+                    let cov = if dx == 0.0 { 1.0 } else { (rad - dx + 0.5).clamp(0.0, 1.0) };
+                    self.put(x, y, c, if cov >= 1.0 { full } else { (cov * ca * 256.0) as u32 });
+                }
+                continue;
+            }
+            for x in vis.x..vis.right() {
+                let px = x as f32 + 0.5;
+                let dx = if px < l { l - px } else if px > rt { px - rt } else { 0.0 };
+                let d = (dx * dx + dy * dy).sqrt() - rad;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(x, y, c, if cov >= 1.0 { full } else { (cov * ca * 256.0) as u32 });
+                }
+            }
+        }
+    }
+
+    /// A filled rounded box with a 1px border (border drawn first, fill inset).
+    pub fn panel(&mut self, r: R, radius: f32, fill: u32, border: u32) {
+        self.rrect(r, radius, border);
+        self.rrect(r.inset(1, 1), (radius - 1.0).max(0.0), fill);
+    }
+
+    /// A soft radial glow: `max_alpha` at the centre fading to nothing at `radius`.
+    pub fn glow(&mut self, cx: i32, cy: i32, radius: i32, c: u32, max_alpha: f32) {
+        let r = R::new(cx - radius, cy - radius, radius * 2, radius * 2).intersect(&self.clip);
+        if r.is_empty() || self.px.is_null() {
+            return;
+        }
+        unsafe { GdiFlush() };
+        let rad = radius as f32;
+        for y in r.y..r.bottom() {
+            let dy = y as f32 + 0.5 - cy as f32;
+            for x in r.x..r.right() {
+                let dx = x as f32 + 0.5 - cx as f32;
+                let d = (dx * dx + dy * dy).sqrt() / rad;
+                if d < 1.0 {
+                    let a = max_alpha * (1.0 - d) * (1.0 - d);
+                    self.put(x, y, c, (a * 256.0) as u32);
+                }
+            }
+        }
+    }
+
+    pub fn circle(&mut self, cx: i32, cy: i32, radius: i32, c: u32) {
+        self.rrect(R::new(cx - radius, cy - radius, radius * 2, radius * 2), radius as f32, c);
+    }
+
+    pub fn text(&mut self, s: &str, r: R, font: HFONT, c: u32, fmt: u32) {
+        if s.is_empty() || !self.visible(&r) {
+            return;
+        }
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let mut rc = RECT { left: r.x, top: r.y - self.oy, right: r.right(), bottom: r.bottom() - self.oy };
+        unsafe {
+            SelectObject(self.dc, font);
+            SetTextColor(self.dc, colorref(c));
+            DrawTextW(self.dc, w.as_ptr(), w.len() as i32, &mut rc, fmt | DT_NOPREFIX | DT_SINGLELINE);
+        }
+    }
+
+    pub fn measure(&self, s: &str, font: HFONT) -> i32 {
+        let w: Vec<u16> = s.encode_utf16().collect();
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        unsafe {
+            SelectObject(self.dc, font);
+            GetTextExtentPoint32W(self.dc, w.as_ptr(), w.len() as i32, &mut sz);
+        }
+        sz.cx
+    }
+
+    /// Copies the strip to `dst` at its window position.
+    pub fn blit(&self, dst: HDC) {
+        unsafe {
+            BitBlt(dst, 0, self.oy, self.w, self.sh, self.dc, 0, 0, SRCCOPY);
+        }
+    }
+
+    /// Row `y` (strip-relative) as BGRA pixels, for image export.
+    pub fn row(&self, y: i32) -> &[u32] {
+        unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts(self.px.add((y * self.stride) as usize), self.w as usize)
+        }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.bmp.is_null() {
+                SelectObject(self.dc, self.old);
+                DeleteObject(self.bmp);
+            }
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+pub const LEFT: u32 = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
+pub const RIGHT: u32 = DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS;
+pub const CENTER: u32 = DT_CENTER | DT_VCENTER;
+pub const PATH: u32 = DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS;
+
+pub fn font(px: f32, weight: i32, face: &str) -> HFONT {
+    let f: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        CreateFontW(
+            -(px.round() as i32),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            f.as_ptr(),
+        )
+    }
+}
+
+/// Every font the UI uses, rebuilt when the DPI changes.
+pub struct Fonts {
+    pub body: HFONT,
+    pub body_md: HFONT,
+    pub body_sb: HFONT,
+    pub small: HFONT,
+    pub small_md: HFONT,
+    pub tiny: HFONT,
+    pub cap: HFONT,
+    pub h1: HFONT,
+    pub num: HFONT,
+    pub icon: HFONT,
+    pub icon_sm: HFONT,
+}
+
+pub const UI_FACE: &str = "Segoe UI";
+pub const ICON_FACE: &str = "Segoe MDL2 Assets";
+
+impl Fonts {
+    pub fn new(s: f32) -> Fonts {
+        Fonts {
+            body: font(14.0 * s, 400, UI_FACE),
+            body_md: font(14.0 * s, 500, UI_FACE),
+            body_sb: font(14.0 * s, 600, UI_FACE),
+            small: font(12.5 * s, 400, UI_FACE),
+            small_md: font(12.5 * s, 600, UI_FACE),
+            tiny: font(11.5 * s, 400, UI_FACE),
+            cap: font(11.0 * s, 600, UI_FACE),
+            h1: font(21.0 * s, 600, UI_FACE),
+            num: font(27.0 * s, 600, UI_FACE),
+            icon: font(15.0 * s, 400, ICON_FACE),
+            icon_sm: font(11.0 * s, 400, ICON_FACE),
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in [
+            self.body, self.body_md, self.body_sb, self.small, self.small_md, self.tiny, self.cap, self.h1,
+            self.num, self.icon, self.icon_sm,
+        ] {
+            unsafe {
+                DeleteObject(f);
+            }
+        }
+    }
+}
