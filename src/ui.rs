@@ -9,6 +9,7 @@ use crate::canvas::{alpha, Canvas, Fonts, R, CENTER, LEFT, PATH, RIGHT};
 use crate::derive::{self, Derived, Filter, RangeKind, SortKey};
 use crate::model::{folder_name, Provider, Session};
 use crate::scan::{self, ScanResult};
+use crate::theme::{self, th};
 use crate::{export, fmt, store, time, trash};
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -21,20 +22,6 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-pub const BG: u32 = 0xFF0D0F13;
-pub const SIDE: u32 = 0xFF12141A;
-pub const CARD: u32 = 0xFF161920;
-pub const LINE: u32 = 0xFF242833;
-pub const HOVER: u32 = 0xFF1C2029;
-pub const SEL: u32 = 0xFF262C3A;
-pub const FIELD: u32 = 0xFF1A1E26;
-pub const TEXT: u32 = 0xFFE8EAEF;
-pub const DIM: u32 = 0xFFA3AAB7;
-pub const FAINT: u32 = 0xFF6E7582;
-pub const ACCENT: u32 = 0xFF8EA6FF;
-pub const DANGER: u32 = 0xFFF0716A;
-pub const GOOD: u32 = 0xFF4CC38A;
 
 const WM_SCAN_DONE: u32 = WM_APP + 1;
 const TIMER_TOAST: usize = 1;
@@ -57,6 +44,37 @@ const IC_CHECKED: &str = "\u{E73A}";
 const IC_SEARCH: &str = "\u{E721}";
 const IC_SHARE: &str = "\u{E72D}";
 const IC_REFRESH: &str = "\u{E72C}";
+const IC_SUN: &str = "\u{E706}";
+const IC_MOON: &str = "\u{E708}";
+const IC_GEAR: &str = "\u{E713}";
+
+/// Colours for the token kinds, used by the breakdown and the chart.
+const KIND_COLORS: [u32; 4] = [0xFF5E92F0, 0xFF3FBF94, 0xFFE0A63A, 0xFFE46FA8];
+const KIND_NAMES: [&str; 4] = ["Input", "Cache read", "Cache write", "Output"];
+
+fn kinds(u: &crate::model::Usage) -> [u64; 4] {
+    [u.input, u.cache_read, u.cache_write + u.cache_write_1h, u.output]
+}
+
+/// A multi-line breakdown for tooltips.
+fn usage_tip(title: &str, u: &crate::model::Usage) -> String {
+    format!(
+        "{title}\nInput {} · Cache read {}\nCache write {} · Output {}\nReasoning {} (part of output)",
+        fmt::tokens(u.input),
+        fmt::tokens(u.cache_read),
+        fmt::tokens(u.cache_write + u.cache_write_1h),
+        fmt::tokens(u.output),
+        fmt::tokens(u.reasoning)
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum ChartMode {
+    #[default]
+    Agents,
+    Kinds,
+    Cumulative,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Tab {
@@ -79,6 +97,9 @@ enum Hit {
     MenuItem(usize),
     Refresh,
     Export,
+    ThemeToggle,
+    SettingsMenu,
+    Chart(ChartMode),
     DeleteSelected,
     ClearSelection,
     /// Swallows clicks (menu body, selection bar background, read-only rows).
@@ -96,6 +117,10 @@ enum MenuAction {
     Select(Vec<usize>),
     Open(String),
     Copy(String),
+    Theme(theme::Base),
+    Accent(Option<u32>),
+    CustomAccent,
+    Elevate,
 }
 
 struct MenuItem {
@@ -114,6 +139,8 @@ enum Deferred {
     Nothing,
     Confirm(Vec<usize>),
     Export,
+    CustomAccent,
+    Elevate,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -124,6 +151,15 @@ struct Settings {
     desc: bool,
     custom_from: i32,
     custom_to: i32,
+    #[serde(default)]
+    theme: theme::Base,
+    #[serde(default)]
+    accent: Option<u32>,
+    #[serde(default)]
+    chart: ChartMode,
+    /// The dark theme the sun/moon toggle returns to.
+    #[serde(default)]
+    last_dark: theme::Base,
 }
 
 #[derive(Default)]
@@ -184,6 +220,15 @@ struct App {
 
     derived: Derived,
     dirty: bool,
+
+    theme: theme::Base,
+    last_dark: theme::Base,
+    accent: Option<u32>,
+    chart_mode: ChartMode,
+    admin: bool,
+    /// The search box is a native child window, so it is hidden while a
+    /// sidebar menu would sit underneath it.
+    search_hidden: bool,
 
     search: HWND,
     from_edit: HWND,
@@ -272,8 +317,74 @@ impl App {
                 desc: self.desc,
                 custom_from: self.custom.0,
                 custom_to: self.custom.1,
+                theme: self.theme,
+                accent: self.accent,
+                chart: self.chart_mode,
+                last_dark: self.last_dark,
             },
         );
+    }
+
+    fn apply_theme(&mut self) {
+        theme::set(theme::build(self.theme, self.accent));
+        if self.theme.is_dark() {
+            self.last_dark = self.theme;
+        }
+        unsafe {
+            style_window(self.hwnd);
+            let old = FIELD_BRUSH.with(|b| b.replace(CreateSolidBrush(crate::canvas::colorref(th().field))));
+            if !old.is_null() {
+                DeleteObject(old);
+            }
+            RedrawWindow(self.hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+        self.save_settings();
+    }
+
+    fn open_settings_menu(&mut self) {
+        let mark = |on: bool| if on { "✓  " } else { "     " };
+        let mut items: Vec<MenuItem> = theme::Base::ALL
+            .iter()
+            .map(|b| MenuItem {
+                label: format!("{}{}", mark(*b == self.theme), b.label()),
+                action: MenuAction::Theme(*b),
+                enabled: true,
+                danger: false,
+            })
+            .collect();
+        items.push(MenuItem {
+            label: format!("{}Theme accent", mark(self.accent.is_none())),
+            action: MenuAction::Accent(None),
+            enabled: true,
+            danger: false,
+        });
+        for (name, col) in theme::ACCENTS {
+            items.push(MenuItem {
+                label: format!("{}{name}", mark(self.accent == Some(col))),
+                action: MenuAction::Accent(Some(col)),
+                enabled: true,
+                danger: false,
+            });
+        }
+        let custom = self.accent.filter(|a| !theme::ACCENTS.iter().any(|(_, c)| c == a));
+        items.push(MenuItem {
+            label: match custom {
+                Some(c) => format!("✓  Custom accent #{:06X}…", c & 0xFFFFFF),
+                None => "     Custom accent…".to_string(),
+            },
+            action: MenuAction::CustomAccent,
+            enabled: true,
+            danger: false,
+        });
+        items.push(MenuItem {
+            label: if self.admin { "     Running as administrator".to_string() } else { "     Restart as administrator".to_string() },
+            action: MenuAction::Elevate,
+            enabled: !self.admin,
+            danger: false,
+        });
+        let anchor = self.hits.iter().find(|(_, h)| *h == Hit::SettingsMenu).map(|(r, _)| *r).unwrap_or_default();
+        self.menu = Some(Menu { anchor, items });
+        self.invalidate();
     }
 
     fn invalidate(&self) {
@@ -369,6 +480,16 @@ impl App {
         if self.dirty {
             self.recompute();
         }
+        let hide = self.menu.as_ref().is_some_and(|m| m.anchor.x < self.side_w());
+        if hide != self.search_hidden {
+            self.search_hidden = hide;
+            let custom = self.range == RangeKind::Custom;
+            unsafe {
+                ShowWindow(self.search, if hide { SW_HIDE } else { SW_SHOW });
+                ShowWindow(self.from_edit, if hide || !custom { SW_HIDE } else { SW_SHOW });
+                ShowWindow(self.to_edit, if hide || !custom { SW_HIDE } else { SW_SHOW });
+            }
+        }
         let (w, h) = self.client;
         if w <= 0 || h <= 0 {
             return;
@@ -403,7 +524,7 @@ impl App {
 
     fn draw(&self, c: &mut Canvas, f: &mut Frame) {
         let (w, h) = self.client;
-        c.fill(R::new(0, 0, w, h), BG);
+        c.fill(R::new(0, 0, w, h), th().bg);
         self.sidebar(c, f);
         self.header(c, f);
 
@@ -412,14 +533,15 @@ impl App {
         let mut y = self.header_h() + self.p(6) - self.scroll;
         if self.sessions.is_empty() {
             let msg = if self.scanning { "Reading session logs…" } else { "No agent history found on this PC yet." };
-            c.text(msg, R::new(self.main_x(), y + self.p(80), self.main_w(), self.p(24)), self.fonts.body, DIM, CENTER);
+            c.text(msg, R::new(self.main_x(), y + self.p(80), self.main_w(), self.p(24)), self.fonts.body, th().dim, CENTER);
             if !self.scanning {
-                let sub = "Agent Ledger reads Claude Code, Codex, OpenCode, Gemini CLI and Antigravity logs from your user profile.";
-                c.text(sub, R::new(self.main_x(), y + self.p(108), self.main_w(), self.p(20)), self.fonts.small, FAINT, CENTER);
+                let sub = "Agent Ledger reads Claude Code, Codex, OpenCode, Antigravity (app and CLI) and Gemini CLI logs from your user profile.";
+                c.text(sub, R::new(self.main_x(), y + self.p(108), self.main_w(), self.p(20)), self.fonts.small, th().faint, CENTER);
             }
             f.bottom = y + self.p(140);
         } else {
             y = self.cards(c, f, y, &clip);
+            y = self.breakdown(c, f, y + self.p(14), &clip);
             y = self.chart(c, f, y + self.p(14), &clip);
             y = self.table(c, f, y + self.p(14), &clip);
             if !self.selected.is_empty() {
@@ -435,13 +557,13 @@ impl App {
         let (_, h) = self.client;
         let sw = self.side_w();
         let full = R::new(0, 0, sw, h);
-        c.fill(full, SIDE);
-        c.fill(R::new(sw - 1, 0, 1, h), LINE);
+        c.fill(full, th().side);
+        c.fill(R::new(sw - 1, 0, 1, h), th().line);
         let fo = &self.fonts;
 
         // Mark: three rising bars.
         let m = R::new(self.p(20), self.p(22), self.p(30), self.p(30));
-        c.rrect(m, self.p(8) as f32, 0xFF1F2430);
+        c.rrect(m, self.p(8) as f32, th().mark);
         let bw = self.p(5);
         for (i, (hh, col)) in [(9.0, Provider::AntigravityCli.color()), (15.0, Provider::Codex.color()), (20.0, Provider::ClaudeCode.color())]
             .iter()
@@ -451,57 +573,75 @@ impl App {
             let x = m.x + self.p(6) + i as i32 * (bw + self.p(2));
             c.rrect(R::new(x, m.bottom() - self.p(5) - bh, bw, bh), 1.5 * self.scale, *col);
         }
-        c.text("Agent Ledger", R::new(self.p(60), self.p(20), sw - self.p(70), self.p(20)), fo.body_sb, TEXT, LEFT);
+        c.text("Agent Ledger", R::new(self.p(60), self.p(20), sw - self.p(136), self.p(20)), fo.body_sb, th().text, LEFT);
+        let gear = R::new(sw - self.p(44), self.p(21), self.p(30), self.p(30));
+        let sun = R::new(gear.x - self.p(32), gear.y, gear.w, gear.h);
+        for (r, icon, hit, tip) in [
+            (sun, if th().dark { IC_SUN } else { IC_MOON }, Hit::ThemeToggle, if th().dark { "Switch to light mode" } else { "Switch to dark mode" }),
+            (gear, IC_GEAR, Hit::SettingsMenu, "Themes, accent colour and administrator mode"),
+        ] {
+            let open = hit == Hit::SettingsMenu && self.menu.as_ref().is_some_and(|m| m.anchor == r);
+            if self.hot(&r, &full) || open {
+                c.rrect(r, self.p(8) as f32, th().hover);
+            }
+            c.text(icon, r, fo.icon_sm, if open { th().text } else { th().dim }, CENTER);
+            f.hit(r, &full, hit);
+            f.tip(r, &full, tip.to_string());
+        }
         let sub = if self.scanning {
             "Reading logs…".to_string()
         } else if let Some((ms, parsed, _)) = self.scan_info {
-            format!("{} · read in {:.1} s{}", fmt::plural(self.sessions.len(), "session", "sessions"), ms as f64 / 1000.0, if parsed == 0 { " (cached)" } else { "" })
+            format!("{} · {:.1} s{}", fmt::plural(self.sessions.len(), "session", "sessions"), ms as f64 / 1000.0, if parsed == 0 { " · cached" } else { "" })
         } else {
             String::new()
         };
-        c.text(&sub, R::new(self.p(60), self.p(39), sw - self.p(70), self.p(16)), fo.tiny, FAINT, LEFT);
+        c.text(&sub, R::new(self.p(60), self.p(39), sw - self.p(136), self.p(16)), fo.tiny, th().faint, LEFT);
 
         let d = &self.derived;
         let mut y = self.p(80);
-        c.text("AGENTS", R::new(self.p(22), y, sw, self.p(16)), fo.cap, FAINT, LEFT);
+        c.text("AGENTS", R::new(self.p(22), y, sw, self.p(16)), fo.cap, th().faint, LEFT);
         y += self.p(22);
         let mut rows: Vec<(Option<Provider>, String, u32, &derive::Agg)> =
-            vec![(None, "All agents".to_string(), TEXT, &d.all)];
+            vec![(None, "All agents".to_string(), th().text, &d.all)];
         for p in &self.found {
+            // Agents with nothing in this range stay out of the way.
+            if d.providers[p.index()].sessions == 0 && self.provider != Some(*p) {
+                continue;
+            }
             rows.push((Some(*p), p.label().to_string(), p.color(), &d.providers[p.index()]));
         }
         for (p, label, color, agg) in rows {
             let r = R::new(self.p(10), y, sw - self.p(20), self.p(50));
             let selected = self.provider == p;
             if selected {
-                c.rrect(r, self.p(8) as f32, SEL);
+                c.rrect(r, self.p(8) as f32, th().sel);
             } else if self.hot(&r, &full) {
-                c.rrect(r, self.p(8) as f32, HOVER);
+                c.rrect(r, self.p(8) as f32, th().hover);
             }
             let cy = r.y + self.p(17);
             if p.is_some() {
                 c.circle(r.x + self.p(14), cy, self.p(4), color);
             } else {
-                c.circle(r.x + self.p(14), cy, self.p(5), DIM);
-                c.circle(r.x + self.p(14), cy, self.p(3), if selected { SEL } else { SIDE });
+                c.circle(r.x + self.p(14), cy, self.p(5), th().dim);
+                c.circle(r.x + self.p(14), cy, self.p(3), if selected { th().sel } else { th().side });
             }
-            c.text(&label, R::new(r.x + self.p(28), r.y + self.p(7), r.w - self.p(110), self.p(20)), fo.body_md, TEXT, LEFT);
+            c.text(&label, R::new(r.x + self.p(28), r.y + self.p(7), r.w - self.p(110), self.p(20)), fo.body_md, th().text, LEFT);
             let tracks = true;
             let right = if tracks { fmt::tokens(agg.usage.total()) } else { String::new() };
-            c.text(&right, R::new(r.right() - self.p(92), r.y + self.p(7), self.p(80), self.p(20)), fo.small_md, DIM, RIGHT);
+            c.text(&right, R::new(r.right() - self.p(92), r.y + self.p(7), self.p(80), self.p(20)), fo.small_md, th().dim, RIGHT);
             let line2 = if tracks {
                 format!("{} · {}", fmt::cost(agg.cost), fmt::plural(agg.sessions as usize, "session", "sessions"))
             } else {
                 format!("{} · no token data", fmt::plural(agg.sessions as usize, "session", "sessions"))
             };
-            c.text(&line2, R::new(r.x + self.p(28), r.y + self.p(27), r.w - self.p(40), self.p(16)), fo.tiny, FAINT, LEFT);
+            c.text(&line2, R::new(r.x + self.p(28), r.y + self.p(27), r.w - self.p(40), self.p(16)), fo.tiny, th().faint, LEFT);
             f.hit(r, &full, Hit::Agent(p));
             y += self.p(52);
         }
 
         if d.clients.len() > 1 || self.client_filter.is_some() {
             y += self.p(14);
-            c.text("CLIENTS", R::new(self.p(22), y, sw, self.p(16)), fo.cap, FAINT, LEFT);
+            c.text("CLIENTS", R::new(self.p(22), y, sw, self.p(16)), fo.cap, th().faint, LEFT);
             y += self.p(22);
             let bottom_limit = h - self.p(150);
             for (name, n) in &d.clients {
@@ -511,12 +651,12 @@ impl App {
                 let r = R::new(self.p(10), y, sw - self.p(20), self.p(30));
                 let selected = self.client_filter.as_deref() == Some(name.as_str());
                 if selected {
-                    c.rrect(r, self.p(7) as f32, SEL);
+                    c.rrect(r, self.p(7) as f32, th().sel);
                 } else if self.hot(&r, &full) {
-                    c.rrect(r, self.p(7) as f32, HOVER);
+                    c.rrect(r, self.p(7) as f32, th().hover);
                 }
-                c.text(name, R::new(r.x + self.p(14), r.y, r.w - self.p(60), r.h), fo.small, if selected { TEXT } else { DIM }, LEFT);
-                c.text(&n.to_string(), R::new(r.right() - self.p(52), r.y, self.p(40), r.h), fo.tiny, FAINT, RIGHT);
+                c.text(name, R::new(r.x + self.p(14), r.y, r.w - self.p(60), r.h), fo.small, if selected { th().text } else { th().dim }, LEFT);
+                c.text(&n.to_string(), R::new(r.right() - self.p(52), r.y, self.p(40), r.h), fo.tiny, th().faint, RIGHT);
                 f.hit(r, &full, Hit::Client(if selected { None } else { Some(name.clone()) }));
                 y += self.p(31);
             }
@@ -533,42 +673,42 @@ impl App {
         ] {
             let hot = self.hot(&r, &full);
             let (bg, border) = if primary {
-                (if hot { 0xFF2C3550 } else { 0xFF232A3F }, 0xFF34405F)
+                (if hot { th().primary_hot } else { th().primary }, th().primary_line)
             } else {
-                (if hot { HOVER } else { SIDE }, LINE)
+                (if hot { th().hover } else { th().side }, th().line)
             };
             c.panel(r, self.p(9) as f32, bg, border);
             let tw = c.measure(label, fo.small_md) + self.p(24);
             let x0 = r.x + (r.w - tw) / 2;
-            c.text(icon, R::new(x0, r.y, self.p(18), r.h), fo.icon_sm, if primary { ACCENT } else { DIM }, LEFT);
-            c.text(label, R::new(x0 + self.p(24), r.y, tw, r.h), fo.small_md, TEXT, LEFT);
+            c.text(icon, R::new(x0, r.y, self.p(18), r.h), fo.icon_sm, if primary { th().accent } else { th().dim }, LEFT);
+            c.text(label, R::new(x0 + self.p(24), r.y, tw, r.h), fo.small_md, th().text, LEFT);
             if !label.is_empty() && hit == Hit::Refresh {
-                c.text("F5", R::new(r.right() - self.p(40), r.y, self.p(28), r.h), fo.tiny, FAINT, RIGHT);
+                c.text("F5", R::new(r.right() - self.p(40), r.y, self.p(28), r.h), fo.tiny, th().faint, RIGHT);
             }
             f.hit(r, &full, hit);
         }
         let mem = format!("Memory {} · no background tasks", fmt::bytes(private_bytes()));
-        c.text(&mem, R::new(bx, h - self.p(40), bw, self.p(16)), fo.tiny, FAINT, LEFT);
+        c.text(&mem, R::new(bx, h - self.p(40), bw, self.p(16)), fo.tiny, th().faint, LEFT);
         let src = format!("Prices: {}", self.price_sources.join(" + "));
-        c.text(&src, R::new(bx, h - self.p(24), bw, self.p(16)), fo.tiny, FAINT, LEFT);
+        c.text(&src, R::new(bx, h - self.p(24), bw, self.p(16)), fo.tiny, th().faint, LEFT);
     }
 
-    fn segmented(&self, c: &mut Canvas, f: &mut Frame, right: i32, y: i32, items: &[(String, Hit, bool)]) -> R {
+    fn segmented(&self, c: &mut Canvas, f: &mut Frame, right: i32, y: i32, items: &[(String, Hit, bool)], clip: &R) -> R {
         let fo = &self.fonts;
         let widths: Vec<i32> = items.iter().map(|(l, _, _)| c.measure(l, fo.small_md) + self.p(24)).collect();
         let total: i32 = widths.iter().sum::<i32>() + self.p(6);
         let box_ = R::new(right - total, y, total, self.p(34));
-        c.panel(box_, self.p(10) as f32, FIELD, LINE);
-        let full = R::new(0, 0, self.client.0, self.client.1);
+        c.panel(box_, self.p(10) as f32, th().field, th().line);
+        let full = *clip;
         let mut x = box_.x + self.p(3);
         for ((label, hit, selected), w) in items.iter().zip(widths) {
             let r = R::new(x, box_.y + self.p(3), w, box_.h - self.p(6));
             if *selected {
-                c.rrect(r, self.p(7) as f32, SEL);
+                c.rrect(r, self.p(7) as f32, th().sel);
             } else if self.hot(&r, &full) {
-                c.rrect(r, self.p(7) as f32, HOVER);
+                c.rrect(r, self.p(7) as f32, th().hover);
             }
-            c.text(label, r, fo.small_md, if *selected { TEXT } else { DIM }, CENTER);
+            c.text(label, r, fo.small_md, if *selected { th().text } else { th().dim }, CENTER);
             f.hit(r, &full, hit.clone());
             x += w;
         }
@@ -587,24 +727,25 @@ impl App {
         if let Some(cl) = &self.client_filter {
             title = format!("{title} · {cl}");
         }
-        c.text(&title, R::new(x, self.p(20), self.main_w() / 2, self.p(30)), fo.h1, TEXT, LEFT);
+        c.text(&title, R::new(x, self.p(20), self.main_w() / 2, self.p(30)), fo.h1, th().text, LEFT);
         let sub = format!("{} · {} – {}", self.range.long(), time::fmt_day(d.from), time::fmt_day(d.to));
-        c.text(&sub, R::new(x, self.p(51), self.main_w() / 2, self.p(18)), fo.small, FAINT, LEFT);
+        c.text(&sub, R::new(x, self.p(51), self.main_w() / 2, self.p(18)), fo.small, th().faint, LEFT);
 
         let chips: Vec<(String, Hit, bool)> = RangeKind::ALL
             .iter()
             .map(|r| (r.label().to_string(), Hit::Range(*r), *r == self.range))
             .collect();
-        self.segmented(c, f, right, self.p(24), &chips);
+        let full = R::new(0, 0, self.client.0, self.client.1);
+        self.segmented(c, f, right, self.p(24), &chips, &full);
 
         let s = self.search_rect();
-        c.panel(s, self.p(9) as f32, FIELD, LINE);
-        c.text(IC_SEARCH, R::new(s.x + self.p(12), s.y, self.p(18), s.h), fo.icon_sm, FAINT, LEFT);
+        c.panel(s, self.p(9) as f32, th().field, th().line);
+        c.text(IC_SEARCH, R::new(s.x + self.p(12), s.y, self.p(18), s.h), fo.icon_sm, th().faint, LEFT);
         if self.range == RangeKind::Custom {
             let (a, b) = self.date_rects();
-            c.panel(a, self.p(9) as f32, FIELD, LINE);
-            c.panel(b, self.p(9) as f32, FIELD, LINE);
-            c.text("to", R::new(a.right(), a.y, b.x - a.right(), a.h), fo.small, FAINT, CENTER);
+            c.panel(a, self.p(9) as f32, th().field, th().line);
+            c.panel(b, self.p(9) as f32, th().field, th().line);
+            c.text("to", R::new(a.right(), a.y, b.x - a.right(), a.h), fo.small, th().faint, CENTER);
         }
 
         let n = |v: usize| if v > 0 { format!(" {v}") } else { String::new() };
@@ -613,8 +754,8 @@ impl App {
             (format!("Sessions{}", n(d.rows.len())), Hit::Tab(Tab::Sessions), self.tab == Tab::Sessions),
             (format!("Models{}", n(d.models.len())), Hit::Tab(Tab::Models), self.tab == Tab::Models),
         ];
-        self.segmented(c, f, right, s.y, &tabs);
-        c.fill(R::new(self.side_w(), self.header_h() - 1, self.client.0 - self.side_w(), 1), LINE);
+        self.segmented(c, f, right, s.y, &tabs, &full);
+        c.fill(R::new(self.side_w(), self.header_h() - 1, self.client.0 - self.side_w(), 1), th().line);
     }
 
     fn cards(&self, c: &mut Canvas, _f: &mut Frame, y: i32, _clip: &R) -> i32 {
@@ -632,8 +773,8 @@ impl App {
             "if billed at API list prices".to_string()
         };
         let cards = [
-            ("Tokens", fmt::tokens(t.total()), format!("in {} · out {} · cache {}", fmt::tokens(t.input), fmt::tokens(t.output), fmt::tokens(t.cache())), ACCENT),
-            ("API value", fmt::cost(d.cost), cost_sub, GOOD),
+            ("Tokens", fmt::tokens(t.total()), format!("in {} · out {} · cache {}", fmt::tokens(t.input), fmt::tokens(t.output), fmt::tokens(t.cache())), th().accent),
+            ("API value", fmt::cost(d.cost), cost_sub, th().good),
             ("Sessions", fmt::group(d.rows.len() as u64), format!("{} · {} active days", fmt::plural(d.folders.len(), "folder", "folders"), d.active_days), Provider::ClaudeCode.color()),
             ("On disk", fmt::bytes(d.bytes), "logs, checkpoints and tool output".to_string(), Provider::Antigravity.color()),
         ];
@@ -642,84 +783,206 @@ impl App {
             if !c.visible(&r) {
                 continue;
             }
-            c.panel(r, self.p(12) as f32, CARD, LINE);
+            c.panel(r, self.p(12) as f32, th().card, th().line);
             c.rrect(R::new(r.x + self.p(16), r.y + self.p(19), self.p(6), self.p(6)), 3.0 * self.scale, *tint);
-            c.text(label, R::new(r.x + self.p(28), r.y + self.p(13), r.w - self.p(40), self.p(18)), fo.small_md, DIM, LEFT);
-            c.text(value, R::new(r.x + self.p(16), r.y + self.p(36), r.w - self.p(32), self.p(36)), fo.num, TEXT, LEFT);
-            c.text(sub, R::new(r.x + self.p(16), r.y + self.p(75), r.w - self.p(32), self.p(16)), fo.tiny, FAINT, LEFT);
+            c.text(label, R::new(r.x + self.p(28), r.y + self.p(13), r.w - self.p(40), self.p(18)), fo.small_md, th().dim, LEFT);
+            c.text(value, R::new(r.x + self.p(16), r.y + self.p(36), r.w - self.p(32), self.p(36)), fo.num, th().text, LEFT);
+            c.text(sub, R::new(r.x + self.p(16), r.y + self.p(75), r.w - self.p(32), self.p(16)), fo.tiny, th().faint, LEFT);
         }
         y + h
+    }
+
+    fn breakdown(&self, c: &mut Canvas, f: &mut Frame, y: i32, clip: &R) -> i32 {
+        let fo = &self.fonts;
+        let t = self.derived.total;
+        // Drawn even when off this strip: click targets come from the first strip.
+        let card = R::new(self.main_x(), y, self.main_w(), self.p(100));
+        c.panel(card, self.p(12) as f32, th().card, th().line);
+        c.text("Token breakdown", R::new(card.x + self.p(18), card.y + self.p(12), self.p(240), self.p(20)), fo.body_sb, th().text, LEFT);
+        let total = t.total();
+        let note = "Cached input counts as cache read · reasoning is part of output";
+        c.text(note, R::new(card.x + self.p(240), card.y + self.p(12), card.w - self.p(258), self.p(20)), fo.tiny, th().faint, RIGHT);
+
+        let bar = R::new(card.x + self.p(18), card.y + self.p(42), card.w - self.p(36), self.p(8));
+        c.rrect(bar, self.p(4) as f32, th().line);
+        let k = kinds(&t);
+        if total > 0 {
+            // Cumulative runs drawn longest first, so only the ends are rounded.
+            let mut acc = 0u64;
+            let ends: Vec<i32> = k
+                .iter()
+                .map(|v| {
+                    acc += v;
+                    ((acc as f64 / total as f64) * bar.w as f64).round() as i32
+                })
+                .collect();
+            for i in (0..4).rev() {
+                if k[i] > 0 {
+                    c.rrect(R::new(bar.x, bar.y, ends[i].max(self.p(4)), bar.h), self.p(4) as f32, KIND_COLORS[i]);
+                }
+            }
+        }
+        let mut items: Vec<(String, u32, u64, String)> = (0..4)
+            .map(|i| {
+                let pct = if total > 0 { k[i] as f64 * 100.0 / total as f64 } else { 0.0 };
+                (KIND_NAMES[i].to_string(), KIND_COLORS[i], k[i], format!("{pct:.1}%"))
+            })
+            .collect();
+        items.push((
+            "Reasoning".to_string(),
+            KIND_COLORS[3],
+            t.reasoning,
+            if t.output > 0 { format!("{:.0}% of output", t.reasoning as f64 * 100.0 / t.output as f64) } else { "—".to_string() },
+        ));
+        let cw = (card.w - self.p(36)) / items.len() as i32;
+        for (i, (name, col, v, pct)) in items.iter().enumerate() {
+            let x = card.x + self.p(18) + i as i32 * cw;
+            let r = R::new(x, card.y + self.p(58), cw - self.p(8), self.p(36));
+            c.circle(x + self.p(4), r.y + self.p(9), self.p(4), *col);
+            if i == 4 {
+                c.circle(x + self.p(4), r.y + self.p(9), self.p(2), th().card);
+            }
+            c.text(name, R::new(x + self.p(14), r.y, r.w - self.p(14), self.p(18)), fo.tiny, th().dim, LEFT);
+            let vs = fmt::tokens(*v);
+            let vw = c.measure(&vs, fo.body_sb);
+            c.text(&vs, R::new(x + self.p(14), r.y + self.p(17), vw + 2, self.p(20)), fo.body_sb, th().text, LEFT);
+            c.text(pct, R::new(x + self.p(20) + vw, r.y + self.p(18), (r.w - vw - self.p(20)).max(0), self.p(20)), fo.tiny, th().faint, LEFT);
+            f.tip(r, clip, format!("{name}\n{} tokens", fmt::group(*v)));
+        }
+        card.bottom()
     }
 
     fn chart(&self, c: &mut Canvas, f: &mut Frame, y: i32, clip: &R) -> i32 {
         let fo = &self.fonts;
         let d = &self.derived;
-        let card = R::new(self.main_x(), y, self.main_w(), self.p(212));
-        if !c.visible(&card) {
-            return card.bottom();
-        }
-        c.panel(card, self.p(12) as f32, CARD, LINE);
-        let title = match d.bar_days {
-            1 => "Tokens per day".to_string(),
-            7 => "Tokens per week".to_string(),
-            n => format!("Tokens per {n} days"),
+        // Drawn even when off this strip: click targets come from the first strip.
+        let card = R::new(self.main_x(), y, self.main_w(), self.p(220));
+        c.panel(card, self.p(12) as f32, th().card, th().line);
+        let mode = self.chart_mode;
+        let per_label = match d.bar_days {
+            1 => "per day".to_string(),
+            7 => "per week".to_string(),
+            n => format!("per {n} days"),
         };
-        c.text(&title, R::new(card.x + self.p(18), card.y + self.p(14), self.p(240), self.p(20)), fo.body_sb, TEXT, LEFT);
+        let title = match mode {
+            ChartMode::Cumulative => "Running total".to_string(),
+            _ => format!("Tokens {per_label}"),
+        };
+        c.text(&title, R::new(card.x + self.p(18), card.y + self.p(16), self.p(200), self.p(20)), fo.body_sb, th().text, LEFT);
+        let modes = [
+            ("By agent".to_string(), Hit::Chart(ChartMode::Agents), mode == ChartMode::Agents),
+            ("By type".to_string(), Hit::Chart(ChartMode::Kinds), mode == ChartMode::Kinds),
+            ("Progress".to_string(), Hit::Chart(ChartMode::Cumulative), mode == ChartMode::Cumulative),
+        ];
+        let seg = self.segmented(c, f, card.right() - self.p(12), card.y + self.p(10), &modes, clip);
 
-        let mut per = [0u64; crate::model::PROVIDERS];
-        for b in &d.bars {
-            for (i, t) in b.tokens.iter().enumerate() {
-                per[i] += t;
+        // Legend, right-aligned before the mode switch.
+        let mut legend: Vec<(String, u32)> = Vec::new();
+        match mode {
+            ChartMode::Agents => {
+                let mut per = [0u64; crate::model::PROVIDERS];
+                for b in &d.bars {
+                    for (i, t) in b.tokens.iter().enumerate() {
+                        per[i] += t;
+                    }
+                }
+                legend.extend(Provider::ALL.iter().filter(|p| per[p.index()] > 0).map(|p| (p.label().to_string(), p.color())));
+            }
+            ChartMode::Kinds => legend.extend((0..4).map(|i| (KIND_NAMES[i].to_string(), KIND_COLORS[i]))),
+            ChartMode::Cumulative => {
+                let total: u64 = d.bars.iter().map(|b| b.total()).sum();
+                legend.push((format!("{} tokens in range", fmt::tokens(total)), th().accent));
             }
         }
-        let mut lx = card.right() - self.p(18);
-        for p in Provider::ALL.iter().rev() {
-            if per[p.index()] == 0 {
-                continue;
+        let mut lx = seg.x - self.p(16);
+        let min_x = card.x + self.p(200);
+        for (label, col) in legend.iter().rev() {
+            let tw = c.measure(label, fo.tiny);
+            if lx - tw - self.p(28) < min_x {
+                break;
             }
-            let tw = c.measure(p.label(), fo.tiny);
             lx -= tw;
-            c.text(p.label(), R::new(lx, card.y + self.p(14), tw + 2, self.p(20)), fo.tiny, DIM, LEFT);
+            c.text(label, R::new(lx, card.y + self.p(17), tw + 2, self.p(20)), fo.tiny, th().dim, LEFT);
             lx -= self.p(14);
-            c.circle(lx + self.p(5), card.y + self.p(24), self.p(4), p.color());
+            c.circle(lx + self.p(5), card.y + self.p(27), self.p(4), *col);
             lx -= self.p(14);
         }
 
-        let plot = R::new(card.x + self.p(18), card.y + self.p(50), card.w - self.p(36) - self.p(44), card.h - self.p(50) - self.p(36));
-        let max = d.bars.iter().map(|b| b.total()).max().unwrap_or(0);
+        let plot = R::new(card.x + self.p(18), card.y + self.p(56), card.w - self.p(36) - self.p(44), card.h - self.p(56) - self.p(36));
+        let mut running = Vec::with_capacity(d.bars.len());
+        let mut acc = 0u64;
+        for b in &d.bars {
+            acc += b.total();
+            running.push(acc);
+        }
+        let max = if mode == ChartMode::Cumulative { acc } else { d.bars.iter().map(|b| b.total()).max().unwrap_or(0) };
         for i in 0..=3 {
             let gy = plot.bottom() - plot.h * i / 3;
-            c.fill(R::new(plot.x, gy, plot.w, 1), if i == 0 { LINE } else { alpha(LINE, 140) });
+            c.fill(R::new(plot.x, gy, plot.w, 1), if i == 0 { th().line } else { alpha(th().line, 140) });
             if i > 0 && max > 0 {
                 let v = max * i as u64 / 3;
-                c.text(&fmt::tokens(v), R::new(plot.right() + self.p(6), gy - self.p(8), self.p(44), self.p(16)), fo.tiny, FAINT, LEFT);
+                c.text(&fmt::tokens(v), R::new(plot.right() + self.p(6), gy - self.p(8), self.p(44), self.p(16)), fo.tiny, th().faint, LEFT);
             }
         }
         if max == 0 {
-            c.text("No token activity in this range", plot, fo.small, FAINT, CENTER);
+            c.text("No token activity in this range", plot, fo.small, th().faint, CENTER);
         }
         let n = d.bars.len().max(1);
         let slot = plot.w as f32 / n as f32;
         let bw = ((slot * 0.68).round() as i32).clamp(1, self.p(22));
+        if mode == ChartMode::Cumulative && max > 0 {
+            // Area under a line through each bar's centre.
+            let yv = |v: u64| plot.bottom() - ((v as f64 / max as f64) * plot.h as f64).round() as i32;
+            let pts: Vec<(f32, i32)> = running
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (plot.x as f32 + (i as f32 + 0.5) * slot, yv(*v)))
+                .collect();
+            let thick = self.p(2).max(2);
+            let mut prev_y = pts.first().map_or(plot.bottom(), |p| p.1);
+            let mut j = 0;
+            for x in plot.x..plot.right() {
+                let fx = x as f32 + 0.5;
+                while j < pts.len() && pts[j].0 < fx {
+                    j += 1;
+                }
+                let y = if j == 0 {
+                    pts[0].1
+                } else if j >= pts.len() {
+                    pts[pts.len() - 1].1
+                } else {
+                    let (a, b) = (pts[j - 1], pts[j]);
+                    let t = (fx - a.0) / (b.0 - a.0).max(1.0);
+                    (a.1 as f32 + (b.1 - a.1) as f32 * t).round() as i32
+                };
+                c.fill(R::new(x, y, 1, plot.bottom() - y), alpha(th().accent, if th().dark { 46 } else { 38 }));
+                let (top, bot) = (y.min(prev_y), y.max(prev_y));
+                c.fill(R::new(x, top - thick / 2, 1, bot - top + thick), th().accent);
+                prev_y = y;
+            }
+        }
         for (i, b) in d.bars.iter().enumerate() {
             let sx = plot.x + (i as f32 * slot) as i32;
             let ex = plot.x + ((i + 1) as f32 * slot) as i32;
             let col = R::new(sx, plot.y - self.p(6), (ex - sx).max(1), plot.h + self.p(6));
             let hot = self.hot(&col, clip);
             if hot {
-                c.rrect(col, self.p(4) as f32, alpha(0xFFFFFF, 12));
+                c.rrect(col, self.p(4) as f32, th().wash);
             }
             let total = b.total();
-            if total > 0 && max > 0 {
+            if total > 0 && max > 0 && mode != ChartMode::Cumulative {
                 let bx = sx + ((slot - bw as f32) / 2.0) as i32;
                 let full = ((total as f64 / max as f64) * plot.h as f64).round().max(2.0) as i32;
                 let rad = (bw as f32 / 2.0).min(3.0 * self.scale);
                 // Top segment first, extended downwards, so only the top is rounded.
                 let mut segs: Vec<(u32, i32)> = Vec::new();
-                for p in Provider::ALL {
-                    let t = b.tokens[p.index()];
+                let parts: Vec<(u32, u64)> = match mode {
+                    ChartMode::Kinds => (0..4).map(|k| (KIND_COLORS[k], kinds(&b.usage)[k])).collect(),
+                    _ => Provider::ALL.iter().map(|p| (p.color(), b.tokens[p.index()])).collect(),
+                };
+                for (col, t) in parts {
                     if t > 0 {
-                        segs.push((p.color(), ((t as f64 / total as f64) * full as f64).round() as i32));
+                        segs.push((col, ((t as f64 / total as f64) * full as f64).round() as i32));
                     }
                 }
                 let mut top = plot.bottom() - full;
@@ -740,17 +1003,30 @@ impl App {
             } else {
                 format!("{} – {}", time::fmt_day_short(b.from), time::fmt_day(b.to))
             };
-            f.tip(col, clip, format!("{label}\n{} tokens · {}", fmt::tokens(total), fmt::cost(b.cost)));
+            let tip = match mode {
+                ChartMode::Agents => {
+                    let mut t = format!("{label}\n{} tokens · {}", fmt::tokens(total), fmt::cost(b.cost));
+                    for p in Provider::ALL {
+                        if b.tokens[p.index()] > 0 {
+                            t.push_str(&format!("\n{} {}", p.label(), fmt::tokens(b.tokens[p.index()])));
+                        }
+                    }
+                    t
+                }
+                ChartMode::Kinds => usage_tip(&format!("{label} · {}", fmt::cost(b.cost)), &b.usage),
+                ChartMode::Cumulative => format!("Through {}\n{} tokens so far · +{}", time::fmt_day(b.to), fmt::tokens(running[i]), fmt::tokens(total)),
+            };
+            f.tip(col, clip, tip);
         }
         // X labels: first, middle, last.
         if let (Some(first), Some(last)) = (d.bars.first(), d.bars.last()) {
             let ly = plot.bottom() + self.p(8);
-            c.text(&time::fmt_day_short(first.from), R::new(plot.x, ly, self.p(120), self.p(16)), fo.tiny, FAINT, LEFT);
-            c.text(&time::fmt_day_short(last.to), R::new(plot.right() - self.p(120), ly, self.p(120), self.p(16)), fo.tiny, FAINT, RIGHT);
+            c.text(&time::fmt_day_short(first.from), R::new(plot.x, ly, self.p(120), self.p(16)), fo.tiny, th().faint, LEFT);
+            c.text(&time::fmt_day_short(last.to), R::new(plot.right() - self.p(120), ly, self.p(120), self.p(16)), fo.tiny, th().faint, RIGHT);
             if d.bars.len() > 4 {
                 let mid = &d.bars[d.bars.len() / 2];
                 let mx = plot.x + (d.bars.len() / 2) as i32 * plot.w / d.bars.len() as i32;
-                c.text(&time::fmt_day_short(mid.from), R::new(mx - self.p(60), ly, self.p(120), self.p(16)), fo.tiny, FAINT, CENTER);
+                c.text(&time::fmt_day_short(mid.from), R::new(mx - self.p(60), ly, self.p(120), self.p(16)), fo.tiny, th().faint, CENTER);
             }
         }
         card.bottom()
@@ -773,11 +1049,12 @@ impl App {
                 ("Last active", 104, Some(SortKey::Updated)),
             ],
             Tab::Models => vec![
-                ("Input", 92, None),
-                ("Output", 92, None),
-                ("Cache", 92, None),
-                ("Sessions", 80, None),
-                ("Cost", 96, None),
+                ("Input", 80, None),
+                ("Cache read", 92, None),
+                ("Cache write", 96, None),
+                ("Output", 80, None),
+                ("Reasoning", 92, None),
+                ("Cost", 88, None),
             ],
         }
     }
@@ -825,7 +1102,7 @@ impl App {
         let row_h = |k: u8| if k == 0 { self.p(56) } else { self.p(52) };
         let body_h: i32 = if lines.is_empty() { self.p(110) } else { lines.iter().map(|(k, _)| row_h(*k)).sum() };
         let card = R::new(x, y, w, head_h + body_h + self.p(6));
-        c.panel(card, self.p(12) as f32, CARD, LINE);
+        c.panel(card, self.p(12) as f32, th().card, th().line);
 
         // Header.
         let head = R::new(x, y, w, head_h);
@@ -845,13 +1122,13 @@ impl App {
         }
         for (r, label, key, align) in heads {
             let active = key.is_some() && key == Some(self.sort);
-            let color = if active { TEXT } else if key.is_some() && self.hot(&r, clip) { DIM } else { FAINT };
+            let color = if active { th().text } else if key.is_some() && self.hot(&r, clip) { th().dim } else { th().faint };
             let up = label.to_uppercase();
             if active {
                 let tw = c.measure(&up, fo.cap);
                 let arrow = if self.desc { IC_DOWN } else { IC_UP };
                 let ax = if align == RIGHT { r.right() - tw - self.p(16) } else { r.x + tw + self.p(5) };
-                c.text(arrow, R::new(ax, r.y, self.p(12), r.h), fo.icon_sm, ACCENT, LEFT);
+                c.text(arrow, R::new(ax, r.y, self.p(12), r.h), fo.icon_sm, th().accent, LEFT);
                 let tr = if align == RIGHT { r } else { R::new(r.x, r.y, tw + 2, r.h) };
                 c.text(&up, tr, fo.cap, color, align);
             } else {
@@ -861,7 +1138,7 @@ impl App {
                 f.hit(r, clip, Hit::Sort(k));
             }
         }
-        c.fill(R::new(x + 1, y + head_h - 1, w - 2, 1), LINE);
+        c.fill(R::new(x + 1, y + head_h - 1, w - 2, 1), th().line);
 
         let mut ry = y + head_h;
         if lines.is_empty() {
@@ -870,7 +1147,7 @@ impl App {
                 _ if !self.query.trim().is_empty() => "No sessions match your search",
                 _ => "No sessions in this range",
             };
-            c.text(msg, R::new(x, ry, w, self.p(110)), fo.body, FAINT, CENTER);
+            c.text(msg, R::new(x, ry, w, self.p(110)), fo.body, th().faint, CENTER);
             return card.bottom();
         }
         let now = time::now();
@@ -879,7 +1156,7 @@ impl App {
             let r = R::new(x + 1, ry, w - 2, h);
             if r.bottom() >= clip.y && r.y <= clip.bottom() {
                 if i > 0 {
-                    c.fill(R::new(x + self.p(16), ry, w - self.p(32), 1), alpha(LINE, 170));
+                    c.fill(R::new(x + self.p(16), ry, w - self.p(32), 1), alpha(th().line, 170));
                 }
                 match kind {
                     0 => self.folder_row(c, f, r, *idx, clip),
@@ -898,16 +1175,16 @@ impl App {
         let folder = &d.folders[fi];
         let open = !self.query.trim().is_empty() || self.expanded.contains(&folder.key);
         if self.hot(&r, clip) {
-            c.fill(r.inset(0, 1), HOVER);
+            c.fill(r.inset(0, 1), th().hover);
         }
         f.hit(r, clip, Hit::Folder(folder.key.clone()));
-        c.text(if open { IC_DOWN } else { IC_RIGHT }, R::new(r.x + self.p(16), r.y, self.p(14), r.h), fo.icon_sm, DIM, LEFT);
+        c.text(if open { IC_DOWN } else { IC_RIGHT }, R::new(r.x + self.p(16), r.y, self.p(14), r.h), fo.icon_sm, th().dim, LEFT);
         let (cols, action) = self.column_rects(&r);
         let nx = r.x + self.p(38);
         let name = folder_name(&folder.path);
         let maxw = cols[0].x - nx - self.p(40);
         let tw = c.measure(name, fo.body_sb).min(maxw);
-        c.text(name, R::new(nx, r.y + self.p(9), maxw, self.p(20)), fo.body_sb, TEXT, LEFT);
+        c.text(name, R::new(nx, r.y + self.p(9), maxw, self.p(20)), fo.body_sb, th().text, LEFT);
         let mut dx = nx + tw + self.p(10);
         for p in Provider::ALL {
             if folder.providers & (1 << p.index()) != 0 {
@@ -915,24 +1192,27 @@ impl App {
                 dx += self.p(10);
             }
         }
-        c.text(&folder.path, R::new(nx, r.y + self.p(30), cols[0].x - nx - self.p(16), self.p(16)), fo.tiny, FAINT, PATH);
+        c.text(&folder.path, R::new(nx, r.y + self.p(30), cols[0].x - nx - self.p(16), self.p(16)), fo.tiny, th().faint, PATH);
         let has_tokens = folder.rows.iter().any(|ri| self.sessions[d.rows[*ri].idx].tracks_tokens);
         let vals = [
-            (folder.rows.len().to_string(), DIM),
-            (if has_tokens { fmt::tokens(folder.usage.total()) } else { "—".into() }, TEXT),
-            (if has_tokens { fmt::cost(folder.cost) } else { "—".into() }, TEXT),
-            (fmt::bytes(folder.bytes), DIM),
-            (time::fmt_relative(folder.updated, time::now()), DIM),
+            (folder.rows.len().to_string(), th().dim),
+            (if has_tokens { fmt::tokens(folder.usage.total()) } else { "—".into() }, th().text),
+            (if has_tokens { fmt::cost(folder.cost) } else { "—".into() }, th().text),
+            (fmt::bytes(folder.bytes), th().dim),
+            (time::fmt_relative(folder.updated, time::now()), th().dim),
         ];
         for (cr, (v, col)) in cols.iter().zip(vals) {
             c.text(&v, *cr, fo.body, col, RIGHT);
         }
+        if has_tokens {
+            f.tip(cols[1], clip, usage_tip("Tokens in this folder", &folder.usage));
+        }
         let btn = R::new(action.x + self.p(10), r.y + (r.h - self.p(32)) / 2, self.p(32), self.p(32));
         let menu_open = self.menu.as_ref().is_some_and(|m| m.anchor == btn);
         if self.hot(&btn, clip) || menu_open {
-            c.rrect(btn, self.p(8) as f32, SEL);
+            c.rrect(btn, self.p(8) as f32, th().sel);
         }
-        c.text(IC_MORE, btn, fo.icon, if menu_open { TEXT } else { DIM }, CENTER);
+        c.text(IC_MORE, btn, fo.icon, if menu_open { th().text } else { th().dim }, CENTER);
         f.hit(btn, clip, Hit::FolderMenu(fi));
     }
 
@@ -945,9 +1225,9 @@ impl App {
         let checked = self.selected.contains(&row.idx);
         let hot = self.hot(&r, clip);
         if checked {
-            c.fill(r.inset(0, 1), alpha(ACCENT, 22));
+            c.fill(r.inset(0, 1), alpha(th().accent, 22));
         } else if hot {
-            c.fill(r.inset(0, 1), HOVER);
+            c.fill(r.inset(0, 1), th().hover);
         }
         f.hit(r, clip, if selectable { Hit::Check(row.idx) } else { Hit::Block });
 
@@ -955,12 +1235,12 @@ impl App {
         let bx = r.x + indent;
         if selectable {
             let icon = if checked { IC_CHECKED } else { IC_BOX };
-            let col = if checked { ACCENT } else if hot { DIM } else { FAINT };
+            let col = if checked { th().accent } else if hot { th().dim } else { th().faint };
             c.text(icon, R::new(bx, r.y, self.p(18), r.h), fo.icon, col, LEFT);
         }
         let (cols, action) = self.column_rects(&r);
         let tx = bx + self.p(28);
-        c.text(&s.title, R::new(tx, r.y + self.p(8), cols[0].x - tx - self.p(16), self.p(20)), fo.body, TEXT, LEFT);
+        c.text(&s.title, R::new(tx, r.y + self.p(8), cols[0].x - tx - self.p(16), self.p(20)), fo.body, th().text, LEFT);
         c.circle(tx + self.p(3), r.y + self.p(36), self.p(3), s.provider.color());
         let mut meta = s.provider.label().to_string();
         if s.client != s.provider.label() && !s.client.starts_with(s.provider.label()) {
@@ -974,7 +1254,7 @@ impl App {
         if s.messages > 0 {
             meta.push_str(&format!(" · {}", fmt::plural(s.messages as usize, if s.tracks_tokens { "reply" } else { "step" }, if s.tracks_tokens { "replies" } else { "steps" })));
         }
-        c.text(&meta, R::new(tx + self.p(12), r.y + self.p(28), cols[0].x - tx - self.p(28), self.p(16)), fo.tiny, FAINT, LEFT);
+        c.text(&meta, R::new(tx + self.p(12), r.y + self.p(28), cols[0].x - tx - self.p(28), self.p(16)), fo.tiny, th().faint, LEFT);
 
         let first = if self.tab == Tab::Sessions {
             time::fmt_datetime(s.started)
@@ -986,29 +1266,35 @@ impl App {
         } else {
             ("—".to_string(), "—".to_string())
         };
-        if !s.tracks_tokens {
-            f.tip(cols[1], clip, "Antigravity doesn't keep readable token counts".to_string());
+        if s.tracks_tokens {
+            f.tip(cols[1], clip, usage_tip("Tokens in this session", &row.usage));
+        } else {
+            f.tip(cols[1], clip, format!("{} doesn't keep readable token counts", s.client));
         }
-        let vals = [(first, DIM), (tok, TEXT), (cost, DIM), (fmt::bytes(s.bytes), DIM), (time::fmt_relative(s.updated, now), DIM)];
+        let vals = [(first, th().dim), (tok, th().text), (cost, th().dim), (fmt::bytes(s.bytes), th().dim), (time::fmt_relative(s.updated, now), th().dim)];
         for (cr, (v, col)) in cols.iter().zip(vals) {
             c.text(&v, *cr, fo.small, col, RIGHT);
         }
 
         let btn = R::new(action.x + self.p(10), r.y + (r.h - self.p(32)) / 2, self.p(32), self.p(32));
         if s.is_live(now) {
-            c.circle(btn.x + self.p(8), btn.y + self.p(16), self.p(3), GOOD);
-            c.text("Live", R::new(btn.x + self.p(14), btn.y, self.p(30), btn.h), fo.tiny, GOOD, LEFT);
+            c.circle(btn.x + self.p(8), btn.y + self.p(16), self.p(3), th().good);
+            c.text("Live", R::new(btn.x + self.p(14), btn.y, self.p(30), btn.h), fo.tiny, th().good, LEFT);
             f.tip(btn, clip, "Active in the last 10 minutes, so it can't be deleted".to_string());
         } else if s.deletable() {
             let bhot = self.hot(&btn, clip);
             if bhot {
-                c.rrect(btn, self.p(8) as f32, alpha(DANGER, 40));
+                c.rrect(btn, self.p(8) as f32, alpha(th().danger, 40));
             }
-            c.text(IC_TRASH, btn, fo.icon, if bhot { DANGER } else if hot { DIM } else { FAINT }, CENTER);
+            c.text(IC_TRASH, btn, fo.icon, if bhot { th().danger } else if hot { th().dim } else { th().faint }, CENTER);
             f.hit(btn, clip, Hit::Delete(row.idx));
-            f.tip(btn, clip, format!("Move to Recycle Bin ({})", fmt::bytes(s.bytes)));
+            f.tip(btn, clip, match (&s.db, s.paths.is_empty()) {
+                (Some(crate::model::DbRef::OpenCode), _) => "Delete from OpenCode (asks first)".to_string(),
+                (Some(_), false) => format!("Move to Recycle Bin and remove from {}'s list ({})", s.provider.label(), fmt::bytes(s.bytes)),
+                _ => format!("Move to Recycle Bin ({})", fmt::bytes(s.bytes)),
+            });
         } else {
-            c.text(IC_LOCK, btn, fo.icon_sm, FAINT, CENTER);
+            c.text(IC_LOCK, btn, fo.icon_sm, th().faint, CENTER);
             f.tip(btn, clip, format!("Stored inside {}'s database; delete it there", s.client));
         }
     }
@@ -1018,29 +1304,36 @@ impl App {
         let d = &self.derived;
         let m = &d.models[mi];
         if self.hot(&r, clip) {
-            c.fill(r.inset(0, 1), HOVER);
+            c.fill(r.inset(0, 1), th().hover);
         }
         let (cols, _) = self.column_rects(&r);
         let tx = r.x + self.p(18);
         let nw = cols[0].x - tx - self.p(24);
         let mr = R::new(tx, r.y + self.p(8), nw, self.p(20));
-        c.text(&fmt::model(&m.model), mr, fo.body, TEXT, LEFT);
+        c.text(&fmt::model(&m.model), mr, fo.body, th().text, LEFT);
         f.tip(mr, clip, m.model.clone());
         c.circle(tx + self.p(3), r.y + self.p(36), self.p(3), m.provider.color());
         let share = if d.total.total() > 0 { m.usage.total() as f64 / d.total.total() as f64 } else { 0.0 };
-        let label = format!("{} · {} · {:.1}% of tokens", m.provider.label(), fmt::tokens(m.usage.total()), share * 100.0);
-        c.text(&label, R::new(tx + self.p(12), r.y + self.p(28), nw - self.p(12), self.p(16)), fo.tiny, FAINT, LEFT);
+        let label = format!(
+            "{} · {} · {} · {:.1}% of tokens",
+            m.provider.label(),
+            fmt::plural(m.sessions as usize, "session", "sessions"),
+            fmt::tokens(m.usage.total()),
+            share * 100.0
+        );
+        c.text(&label, R::new(tx + self.p(12), r.y + self.p(28), nw - self.p(12), self.p(16)), fo.tiny, th().faint, LEFT);
         let u = m.usage;
         let cost = if m.priced { fmt::cost(m.cost) } else { "—".to_string() };
         if !m.priced {
-            f.tip(cols[4], clip, "No list price known. Add one in %LOCALAPPDATA%\\AgentLedger\\prices.json".to_string());
+            f.tip(cols[5], clip, "No list price known. Add one in %LOCALAPPDATA%\\AgentLedger\\prices.json".to_string());
         }
         let vals = [
-            (fmt::tokens(u.input), DIM),
-            (fmt::tokens(u.output), DIM),
-            (fmt::tokens(u.cache()), DIM),
-            (m.sessions.to_string(), DIM),
-            (cost, TEXT),
+            (fmt::tokens(u.input), th().dim),
+            (fmt::tokens(u.cache_read), th().dim),
+            (fmt::tokens(u.cache_write + u.cache_write_1h), th().dim),
+            (fmt::tokens(u.output), th().dim),
+            (fmt::tokens(u.reasoning), th().faint),
+            (cost, th().text),
         ];
         for (cr, (v, col)) in cols.iter().zip(vals) {
             c.text(&v, *cr, fo.small, col, RIGHT);
@@ -1055,23 +1348,23 @@ impl App {
         if !self.selected.is_empty() {
             let bar = R::new(self.main_x(), h - self.p(76), self.main_w(), self.p(56));
             for i in (1..=3).rev() {
-                c.rrect(R::new(bar.x - i * 2, bar.y - i * 2 + 4, bar.w + i * 4, bar.h + i * 4), self.p(14) as f32, alpha(0, 28));
+                c.rrect(R::new(bar.x - i * 2, bar.y - i * 2 + 4, bar.w + i * 4, bar.h + i * 4), self.p(14) as f32, alpha(th().shadow, 28));
             }
-            c.panel(bar, self.p(12) as f32, 0xFF1E2330, 0xFF323A4C);
+            c.panel(bar, self.p(12) as f32, th().raised, th().raised_line);
             f.hit(bar, &full, Hit::Block);
             let bytes: u64 = self.selected.iter().map(|i| self.sessions[*i].bytes).sum();
             let label = format!("{} selected · {}", fmt::plural(self.selected.len(), "session", "sessions"), fmt::bytes(bytes));
-            c.text(&label, R::new(bar.x + self.p(20), bar.y, bar.w / 2, bar.h), fo.body_md, TEXT, LEFT);
+            c.text(&label, R::new(bar.x + self.p(20), bar.y, bar.w / 2, bar.h), fo.body_md, th().text, LEFT);
             let del = R::new(bar.right() - self.p(206), bar.y + self.p(10), self.p(190), self.p(36));
             let clear = R::new(del.x - self.p(92), del.y, self.p(82), del.h);
             let dh = self.hot(&del, &full);
             c.rrect(del, self.p(9) as f32, if dh { 0xFFD9564F } else { 0xFFC0463F });
             c.text(IC_TRASH, R::new(del.x + self.p(16), del.y, self.p(18), del.h), fo.icon_sm, 0xFFFFFFFF, LEFT);
-            c.text("Move to Recycle Bin", R::new(del.x + self.p(36), del.y, del.w - self.p(40), del.h), fo.small_md, 0xFFFFFFFF, LEFT);
+            c.text("Delete selected", R::new(del.x + self.p(36), del.y, del.w - self.p(40), del.h), fo.small_md, 0xFFFFFFFF, LEFT);
             if self.hot(&clear, &full) {
-                c.rrect(clear, self.p(9) as f32, HOVER);
+                c.rrect(clear, self.p(9) as f32, th().hover);
             }
-            c.text("Clear", clear, fo.small_md, DIM, CENTER);
+            c.text("Clear", clear, fo.small_md, th().dim, CENTER);
             f.hit(del, &full, Hit::DeleteSelected);
             f.hit(clear, &full, Hit::ClearSelection);
         }
@@ -1080,34 +1373,48 @@ impl App {
             let tw = c.measure(t, fo.small_md) + self.p(40);
             let off = if self.selected.is_empty() { self.p(28) } else { self.p(92) };
             let r = R::new(self.main_x() + (self.main_w() - tw) / 2, h - off - self.p(38), tw, self.p(38));
-            c.panel(r, self.p(19) as f32, 0xFF262D3D, 0xFF37415A);
-            c.text(t, r, fo.small_md, TEXT, CENTER);
+            c.panel(r, self.p(19) as f32, th().raised, th().raised_line);
+            c.text(t, r, fo.small_md, th().text, CENTER);
         }
 
         if let Some(m) = &self.menu {
             let mw = self.p(286);
             let ih = self.p(34);
             let mh = ih * m.items.len() as i32 + self.p(12);
-            let mut x = m.anchor.right() - mw;
+            let mut x = if m.anchor.x < self.side_w() { m.anchor.x } else { m.anchor.right() - mw };
             let mut y = m.anchor.bottom() + self.p(4);
             if y + mh > h - self.p(8) {
-                y = m.anchor.y - mh - self.p(4);
+                y = (m.anchor.y - mh - self.p(4)).max(self.p(8));
             }
-            x = x.max(self.side_w() + self.p(8));
+            if m.anchor.x >= self.side_w() {
+                x = x.max(self.side_w() + self.p(8));
+            }
             let r = R::new(x, y, mw, mh);
             for i in (1..=4).rev() {
-                c.rrect(R::new(r.x - i, r.y - i + 6, r.w + 2 * i, r.h + 2 * i), self.p(12) as f32, alpha(0, 30));
+                c.rrect(R::new(r.x - i, r.y - i + 6, r.w + 2 * i, r.h + 2 * i), self.p(12) as f32, alpha(th().shadow, 30));
             }
-            c.panel(r, self.p(10) as f32, 0xFF1D212B, 0xFF333A4A);
+            c.panel(r, self.p(10) as f32, th().raised, th().raised_line);
             f.hit(r, &full, Hit::Block);
             for (i, it) in m.items.iter().enumerate() {
                 let ir = R::new(r.x + self.p(6), r.y + self.p(6) + i as i32 * ih, r.w - self.p(12), ih);
                 let hot = it.enabled && ir.contains(self.mouse.0, self.mouse.1);
                 if hot {
-                    c.rrect(ir, self.p(7) as f32, if it.danger { alpha(DANGER, 36) } else { SEL });
+                    c.rrect(ir, self.p(7) as f32, if it.danger { alpha(th().danger, 36) } else { th().sel });
                 }
-                let col = if !it.enabled { FAINT } else if it.danger { DANGER } else { TEXT };
-                c.text(&it.label, R::new(ir.x + self.p(12), ir.y, ir.w - self.p(20), ir.h), fo.small_md, col, LEFT);
+                let col = if !it.enabled { th().faint } else if it.danger { th().danger } else { th().text };
+                let (checked, label) = match it.label.strip_prefix("✓  ") {
+                    Some(t) => (true, t),
+                    None => (false, it.label.trim_start()),
+                };
+                let checkable = it.label.starts_with("✓  ") || it.label.starts_with("     ");
+                let tx = if checkable { ir.x + self.p(34) } else { ir.x + self.p(12) };
+                if checked {
+                    c.text("\u{E73E}", R::new(ir.x + self.p(12), ir.y, self.p(16), ir.h), fo.icon_sm, th().accent, LEFT);
+                }
+                c.text(label, R::new(tx, ir.y, ir.right() - tx - self.p(30), ir.h), fo.small_md, col, LEFT);
+                if let MenuAction::Accent(Some(sw)) = it.action {
+                    c.circle(ir.right() - self.p(18), ir.y + ih / 2, self.p(6), sw);
+                }
                 if it.enabled {
                     f.hit(ir, &full, Hit::MenuItem(i));
                 }
@@ -1121,19 +1428,19 @@ impl App {
                 let lw = lines.iter().map(|l| c.measure(l, fo.small)).max().unwrap_or(0);
                 let lh = self.p(18);
                 let tw = lw + self.p(24);
-                let th = lh * lines.len() as i32 + self.p(14);
+                let tip_h = lh * lines.len() as i32 + self.p(14);
                 let mut x = self.mouse.0 + self.p(14);
                 let mut y = self.mouse.1 + self.p(18);
                 if x + tw > w - self.p(8) {
                     x = self.mouse.0 - tw - self.p(10);
                 }
-                if y + th > h - self.p(8) {
-                    y = self.mouse.1 - th - self.p(10);
+                if y + tip_h > h - self.p(8) {
+                    y = self.mouse.1 - tip_h - self.p(10);
                 }
-                let r = R::new(x, y, tw, th);
-                c.panel(r, self.p(8) as f32, 0xFF232835, 0xFF394257);
+                let r = R::new(x, y, tw, tip_h);
+                c.panel(r, self.p(8) as f32, th().raised, th().raised_line);
                 for (i, l) in lines.iter().enumerate() {
-                    let col = if i == 0 && lines.len() > 1 { DIM } else { TEXT };
+                    let col = if i == 0 && lines.len() > 1 { th().dim } else { th().text };
                     c.text(l, R::new(r.x + self.p(12), r.y + self.p(7) + i as i32 * lh, lw + 4, lh), fo.small, col, LEFT);
                 }
             }
@@ -1266,6 +1573,16 @@ impl App {
                             copy_text(self.hwnd, &text);
                             self.show_toast("Path copied");
                         }
+                        MenuAction::Theme(b) => {
+                            self.theme = b;
+                            self.apply_theme();
+                        }
+                        MenuAction::Accent(a) => {
+                            self.accent = a;
+                            self.apply_theme();
+                        }
+                        MenuAction::CustomAccent => return Deferred::CustomAccent,
+                        MenuAction::Elevate => return Deferred::Elevate,
                     }
                 }
             }
@@ -1327,6 +1644,16 @@ impl App {
             }
             Hit::Refresh => self.start_scan(),
             Hit::Export => return Deferred::Export,
+            Hit::ThemeToggle => {
+                self.theme = if self.theme.is_dark() { theme::Base::Light } else { self.last_dark };
+                self.apply_theme();
+            }
+            Hit::SettingsMenu => self.open_settings_menu(),
+            Hit::Chart(m) => {
+                self.chart_mode = m;
+                self.save_settings();
+                self.invalidate();
+            }
             Hit::MenuItem(_) | Hit::Block => {}
         }
         Deferred::Nothing
@@ -1344,10 +1671,25 @@ impl App {
             fmt::plural(ok.len(), "session", "sessions")
         };
         let skipped = ids.len() - ok.len();
-        let mut msg = format!(
-            "Move {what} ({}) to the Recycle Bin?\n\nThis removes the chat logs and their side files, so the agent can no longer resume them. You can restore them from the Recycle Bin.",
-            fmt::bytes(bytes)
-        );
+        let opencode = ok.iter().filter(|i| matches!(self.sessions[**i].db, Some(crate::model::DbRef::OpenCode))).count();
+        let antigravity = ok.iter().any(|i| matches!(self.sessions[*i].db, Some(crate::model::DbRef::Antigravity { .. })));
+        let mut msg = if opencode == ok.len() {
+            format!("Delete {what} from OpenCode?\n\nOpenCode removes the session and its sub-sessions from its database. This can't be undone.")
+        } else {
+            format!(
+                "Move {what} ({}) to the Recycle Bin?\n\nThis removes the chat logs and their side files, so the agent can no longer resume them. You can restore the files from the Recycle Bin.",
+                fmt::bytes(bytes)
+            )
+        };
+        if opencode > 0 && opencode < ok.len() {
+            msg.push_str(&format!(
+                "\n\n{} will be deleted through OpenCode instead, which can't be undone.",
+                fmt::plural(opencode, "OpenCode session", "OpenCode sessions")
+            ));
+        }
+        if antigravity {
+            msg.push_str("\n\nAntigravity's conversation list is updated too. Close Antigravity first so it doesn't write the conversation back.");
+        }
         if skipped > 0 {
             msg.push_str(&format!("\n\n{} will be kept (live, or managed by their own app).", fmt::plural(skipped, "session", "sessions")));
         }
@@ -1357,7 +1699,18 @@ impl App {
     fn delete(&mut self, ids: Vec<usize>) {
         let paths: Vec<PathBuf> = ids.iter().flat_map(|i| self.sessions[*i].paths.clone()).collect();
         let bytes: u64 = ids.iter().map(|i| self.sessions[*i].bytes).sum();
-        match trash::recycle(&paths) {
+        let res = trash::recycle(&paths).and_then(|()| {
+            for i in &ids {
+                let s = &self.sessions[*i];
+                match &s.db {
+                    Some(crate::model::DbRef::Antigravity { summaries }) => scan::antigravity::forget(&s.id, summaries)?,
+                    Some(crate::model::DbRef::OpenCode) => trash::opencode_delete(&s.id)?,
+                    None => {}
+                }
+            }
+            Ok(())
+        });
+        match res {
             Ok(()) => {
                 let gone: HashSet<usize> = ids.iter().copied().collect();
                 let mut i = 0;
@@ -1367,7 +1720,7 @@ impl App {
                     keep
                 });
                 self.selected.clear();
-                self.show_toast(&format!("Moved {} ({}) to the Recycle Bin", fmt::plural(ids.len(), "session", "sessions"), fmt::bytes(bytes)));
+                self.show_toast(&format!("Deleted {} ({})", fmt::plural(ids.len(), "session", "sessions"), fmt::bytes(bytes)));
                 self.changed();
             }
             Err(e) => self.show_toast(&e),
@@ -1508,6 +1861,52 @@ fn save_dialog(hwnd: HWND, default_name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&file[..len])))
 }
 
+/// Windows' colour picker, seeded with `current` (0xAARRGGBB).
+fn pick_color(hwnd: HWND, current: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    thread_local! {
+        static CUSTOM: RefCell<[u32; 16]> = const { RefCell::new([0x00FFFFFF; 16]) };
+    }
+    CUSTOM.with(|cust| {
+        let mut cust = cust.borrow_mut();
+        let mut cc: CHOOSECOLORW = unsafe { std::mem::zeroed() };
+        cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
+        cc.hwndOwner = hwnd;
+        cc.rgbResult = crate::canvas::colorref(current);
+        cc.lpCustColors = cust.as_mut_ptr();
+        cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+        if unsafe { ChooseColorW(&mut cc) } == 0 {
+            return None;
+        }
+        Some(0xFF00_0000 | crate::canvas::colorref(cc.rgbResult))
+    })
+}
+
+fn is_admin() -> bool {
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
+/// Starts a second, elevated copy through the UAC prompt. True if it started.
+fn relaunch_as_admin(hwnd: HWND) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = wide(&exe.to_string_lossy());
+    let verb = wide("runas");
+    let r = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(hwnd, verb.as_ptr(), exe.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL)
+    };
+    r as isize > 32
+}
+
+/// Title bar colours that follow the theme.
+unsafe fn style_window(hwnd: HWND) {
+    let dark: i32 = th().dark as i32;
+    DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const _, 4);
+    let caption: u32 = crate::canvas::colorref(th().side);
+    DwmSetWindowAttribute(hwnd, 35, &caption as *const u32 as *const _, 4);
+    let text: u32 = crate::canvas::colorref(th().text);
+    DwmSetWindowAttribute(hwnd, 36, &text as *const u32 as *const _, 4);
+}
+
 fn run_deferred(hwnd: HWND, d: Deferred) {
     match d {
         Deferred::Nothing => {}
@@ -1521,6 +1920,23 @@ fn run_deferred(hwnd: HWND, d: Deferred) {
             let r = unsafe { MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) };
             if r == IDOK {
                 with_app(|a| a.delete(ok));
+            }
+        }
+        Deferred::CustomAccent => {
+            if let Some(col) = pick_color(hwnd, th().accent) {
+                with_app(|a| {
+                    a.accent = Some(col);
+                    a.apply_theme();
+                });
+            }
+        }
+        Deferred::Elevate => {
+            if relaunch_as_admin(hwnd) {
+                unsafe {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            } else {
+                with_app(|a| a.show_toast("Administrator mode was not started"));
             }
         }
         Deferred::Export => {
@@ -1544,7 +1960,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if with_app(|a| a.paint(hdc)).is_none() {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                let b = CreateSolidBrush(crate::canvas::colorref(BG));
+                let b = CreateSolidBrush(crate::canvas::colorref(th().bg));
                 FillRect(hdc, &rc, b);
                 DeleteObject(b);
             }
@@ -1629,8 +2045,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CTLCOLOREDIT => {
             let hdc = wp as HDC;
-            SetTextColor(hdc, crate::canvas::colorref(TEXT));
-            SetBkColor(hdc, crate::canvas::colorref(FIELD));
+            SetTextColor(hdc, crate::canvas::colorref(th().text));
+            SetBkColor(hdc, crate::canvas::colorref(th().field));
             FIELD_BRUSH.with(|b| b.get()) as LRESULT
         }
         WM_TIMER => {
@@ -1690,7 +2106,10 @@ pub fn run() {
             hIconSm: make_icon(16),
         };
         RegisterClassExW(&wc);
-        FIELD_BRUSH.with(|b| b.set(CreateSolidBrush(crate::canvas::colorref(FIELD))));
+        let settings = store::read_json::<Settings>("settings.json");
+        let (base, accent) = settings.as_ref().map_or((theme::Base::Midnight, None), |s| (s.theme, s.accent));
+        theme::set(theme::build(base, accent));
+        FIELD_BRUSH.with(|b| b.set(CreateSolidBrush(crate::canvas::colorref(th().field))));
 
         let sys_dpi = GetDpiForSystem().max(96);
         let scale = sys_dpi as f32 / 96.0;
@@ -1702,7 +2121,8 @@ pub fn run() {
         let ww = ((1360.0 * scale) as i32).min(aw - (24.0 * scale) as i32);
         let wh = ((880.0 * scale) as i32).min(ah - (24.0 * scale) as i32);
         let (wx, wy) = if aw > 0 { (wa.left + (aw - ww) / 2, wa.top + (ah - wh) / 2) } else { (CW_USEDEFAULT, CW_USEDEFAULT) };
-        let title = wide("Agent Ledger");
+        let admin = is_admin();
+        let title = wide(if admin { "Agent Ledger (Administrator)" } else { "Agent Ledger" });
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -1720,10 +2140,7 @@ pub fn run() {
         if hwnd.is_null() {
             return;
         }
-        let dark: i32 = 1;
-        DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const _, 4);
-        let caption: u32 = crate::canvas::colorref(SIDE);
-        DwmSetWindowAttribute(hwnd, 35, &caption as *const u32 as *const _, 4);
+        style_window(hwnd);
 
         let edit_class = wide("EDIT");
         let make_edit = |id: usize, cue: &str| {
@@ -1750,7 +2167,6 @@ pub fn run() {
         let to_edit = make_edit(ID_TO, "YYYY-MM-DD");
 
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let settings = store::read_json::<Settings>("settings.json");
         let today = time::today();
         let mut app = App {
             hwnd,
@@ -1784,6 +2200,12 @@ pub fn run() {
             toast: None,
             derived: Derived::default(),
             dirty: true,
+            theme: base,
+            last_dark: settings.as_ref().map_or(theme::Base::Midnight, |s| if s.last_dark.is_dark() { s.last_dark } else { theme::Base::Midnight }),
+            accent,
+            chart_mode: settings.as_ref().map_or(ChartMode::Agents, |s| s.chart),
+            admin,
+            search_hidden: false,
             search,
             from_edit,
             to_edit,

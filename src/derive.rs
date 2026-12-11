@@ -153,6 +153,8 @@ pub struct Bar {
     pub from: i32,
     pub to: i32,
     pub tokens: [u64; crate::model::PROVIDERS],
+    /// The same tokens split by kind (input, cache, output).
+    pub usage: Usage,
     pub cost: f64,
 }
 
@@ -268,6 +270,7 @@ pub fn derive(sessions: &[Session], f: &Filter) -> Derived {
             let i = (b.day - f.from) as usize;
             let bar = &mut d.bars[i / d.bar_days as usize];
             bar.tokens[s.provider.index()] += b.usage.total();
+            bar.usage.add(&b.usage);
             bar.cost += b.cost.unwrap_or(0.0);
             if !b.usage.is_zero() {
                 active[i] = true;

@@ -5,7 +5,7 @@
 use crate::canvas::{alpha, font, Canvas, R, CENTER, LEFT, RIGHT};
 use crate::fmt;
 use crate::model::Provider;
-use crate::ui::{ACCENT, BG, DIM, FAINT, GOOD, LINE, TEXT};
+use crate::theme::th;
 use std::io::Write;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
@@ -33,11 +33,16 @@ pub fn card_from(d: &crate::derive::Derived, scope: String, only: Option<Provide
         sessions: d.rows.len(),
         folders: d.folders.len(),
         active_days: d.active_days,
-        agents: Provider::ALL
-            .iter()
-            .filter(|p| d.providers[p.index()].usage.total() > 0 && only.is_none_or(|x| x == **p))
-            .map(|p| (*p, d.providers[p.index()].usage.total(), d.providers[p.index()].cost))
-            .collect(),
+        agents: {
+            // Biggest first: the card has room for four.
+            let mut v: Vec<(Provider, u64, f64)> = Provider::ALL
+                .iter()
+                .filter(|p| d.providers[p.index()].usage.total() > 0 && only.is_none_or(|x| x == **p))
+                .map(|p| (*p, d.providers[p.index()].usage.total(), d.providers[p.index()].cost))
+                .collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v
+        },
         models: d.models.iter().take(3).map(|m| (fmt::model(&m.model), m.usage.total())).collect(),
         bars: d.bars.iter().map(|b| b.tokens).collect(),
     }
@@ -89,15 +94,15 @@ impl Drop for Fonts {
 }
 
 fn draw(c: &mut Canvas, f: &Fonts, card: &Card) {
-    c.fill(R::new(0, 0, W, H), BG);
+    c.fill(R::new(0, 0, W, H), th().bg);
     // Soft glows in the leading agent's colour and the accent.
-    let lead = card.agents.iter().max_by_key(|a| a.1).map_or(ACCENT, |a| a.0.color());
+    let lead = card.agents.iter().max_by_key(|a| a.1).map_or(th().accent, |a| a.0.color());
     c.glow(W - 120, 0, 560, lead, 0.26);
-    c.glow(40, H + 40, 440, ACCENT, 0.16);
+    c.glow(40, H + 40, 440, th().accent, 0.16);
 
     // Brand row.
     let m = R::new(56, 44, 38, 38);
-    c.rrect(m, 10.0, 0xFF1F2430);
+    c.rrect(m, 10.0, th().mark);
     for (i, (hh, col)) in [(11, Provider::AntigravityCli.color()), (19, Provider::Codex.color()), (26, Provider::ClaudeCode.color())]
         .iter()
         .enumerate()
@@ -105,20 +110,20 @@ fn draw(c: &mut Canvas, f: &Fonts, card: &Card) {
         let x = m.x + 8 + i as i32 * 8;
         c.rrect(R::new(x, m.bottom() - 6 - hh, 6, *hh), 2.0, *col);
     }
-    c.text("Agent Ledger", R::new(106, 44, 300, 38), f.name, TEXT, LEFT);
-    c.text(&format!("{} · {}", card.scope, card.range), R::new(560, 44, W - 616, 38), f.body, DIM, RIGHT);
+    c.text("Agent Ledger", R::new(106, 44, 300, 38), f.name, th().text, LEFT);
+    c.text(&format!("{} · {}", card.scope, card.range), R::new(560, 44, W - 616, 38), f.body, th().dim, RIGHT);
 
     // Headline.
     let hero = fmt::tokens(card.tokens);
     let hw = c.measure(&hero, f.hero);
-    c.text(&hero, R::new(50, 108, hw + 10, 130), f.hero, TEXT, LEFT);
-    c.text("tokens", R::new(50 + hw + 18, 172, 200, 46), f.unit, DIM, LEFT);
+    c.text(&hero, R::new(50, 108, hw + 10, 130), f.hero, th().text, LEFT);
+    c.text("tokens", R::new(50 + hw + 18, 172, 200, 46), f.unit, th().dim, LEFT);
     let lw = c.measure("≈ ", f.lead);
     let cost = fmt::cost(card.cost);
     let cw = c.measure(&cost, f.lead_sb);
-    c.text("≈ ", R::new(56, 238, lw + 2, 40), f.lead, DIM, LEFT);
-    c.text(&cost, R::new(56 + lw, 238, cw + 4, 40), f.lead_sb, GOOD, LEFT);
-    c.text("at API list prices", R::new(56 + lw + cw + 10, 238, 400, 40), f.lead, DIM, LEFT);
+    c.text("≈ ", R::new(56, 238, lw + 2, 40), f.lead, th().dim, LEFT);
+    c.text(&cost, R::new(56 + lw, 238, cw + 4, 40), f.lead_sb, th().good, LEFT);
+    c.text("at API list prices", R::new(56 + lw + cw + 10, 238, 400, 40), f.lead, th().dim, LEFT);
 
     // Stats.
     let avg = if card.active_days > 0 { card.tokens / card.active_days as u64 } else { 0 };
@@ -130,42 +135,42 @@ fn draw(c: &mut Canvas, f: &Fonts, card: &Card) {
     ];
     for (i, (v, l)) in stats.iter().enumerate() {
         let x = 56 + i as i32 * 148;
-        c.text(v, R::new(x, 306, 140, 40), f.stat, TEXT, LEFT);
-        c.text(l, R::new(x, 346, 140, 22), f.small, FAINT, LEFT);
+        c.text(v, R::new(x, 306, 140, 40), f.stat, th().text, LEFT);
+        c.text(l, R::new(x, 346, 140, 22), f.small, th().faint, LEFT);
     }
 
     // By agent.
     let rx = 700;
     let rw = W - 56 - rx;
-    c.text("BY AGENT", R::new(rx, 112, rw, 18), f.cap, FAINT, LEFT);
+    c.text("BY AGENT", R::new(rx, 112, rw, 18), f.cap, th().faint, LEFT);
     let total: u64 = card.agents.iter().map(|a| a.1).sum::<u64>().max(1);
     let mut y = 136;
     for (p, t, cost) in card.agents.iter().take(4) {
         c.circle(rx + 6, y + 14, 6, p.color());
-        c.text(p.label(), R::new(rx + 22, y, 220, 28), f.body, TEXT, LEFT);
-        c.text(&format!("{} · {}", fmt::tokens(*t), fmt::cost(*cost)), R::new(rx + 200, y, rw - 200, 28), f.body, DIM, RIGHT);
-        c.rrect(R::new(rx, y + 34, rw, 6), 3.0, alpha(LINE, 255));
+        c.text(p.label(), R::new(rx + 22, y, 220, 28), f.body, th().text, LEFT);
+        c.text(&format!("{} · {}", fmt::tokens(*t), fmt::cost(*cost)), R::new(rx + 200, y, rw - 200, 28), f.body, th().dim, RIGHT);
+        c.rrect(R::new(rx, y + 34, rw, 6), 3.0, alpha(th().line, 255));
         let fw = ((*t as f64 / total as f64) * rw as f64).round().max(6.0) as i32;
         c.rrect(R::new(rx, y + 34, fw, 6), 3.0, p.color());
         y += 58;
     }
     if card.agents.is_empty() {
-        c.text("No token activity in this range", R::new(rx, y, rw, 28), f.body, FAINT, LEFT);
+        c.text("No token activity in this range", R::new(rx, y, rw, 28), f.body, th().faint, LEFT);
         y += 40;
     }
     if !card.models.is_empty() && y < 350 {
-        c.text("TOP MODELS", R::new(rx, y + 6, rw, 18), f.cap, FAINT, LEFT);
+        c.text("TOP MODELS", R::new(rx, y + 6, rw, 18), f.cap, th().faint, LEFT);
         y += 30;
         for (m, t) in card.models.iter().take(((396 - y) / 24).max(0) as usize) {
-            c.text(m, R::new(rx, y, rw - 110, 24), f.small, DIM, LEFT);
-            c.text(&fmt::tokens(*t), R::new(rx + rw - 110, y, 110, 24), f.small, FAINT, RIGHT);
+            c.text(m, R::new(rx, y, rw - 110, 24), f.small, th().dim, LEFT);
+            c.text(&fmt::tokens(*t), R::new(rx + rw - 110, y, 110, 24), f.small, th().faint, RIGHT);
             y += 24;
         }
     }
 
     // Activity.
     let plot = R::new(56, 410, W - 112, 140);
-    c.fill(R::new(plot.x, plot.bottom(), plot.w, 1), LINE);
+    c.fill(R::new(plot.x, plot.bottom(), plot.w, 1), th().line);
     let max = card.bars.iter().map(|b| b.iter().sum::<u64>()).max().unwrap_or(0);
     if max > 0 {
         let n = card.bars.len() as f32;
@@ -190,12 +195,12 @@ fn draw(c: &mut Canvas, f: &Fonts, card: &Card) {
             }
         }
     } else {
-        c.text("No activity", plot, f.body, FAINT, CENTER);
+        c.text("No activity", plot, f.body, th().faint, CENTER);
     }
     let today = crate::time::fmt_day(crate::time::today());
-    c.text(&format!("Estimated from local session logs · {today}"), R::new(56, 570, 700, 24), f.small, FAINT, LEFT);
+    c.text(&format!("Estimated from local session logs · {today}"), R::new(56, 570, 700, 24), f.small, th().faint, LEFT);
     let names: Vec<&str> = card.agents.iter().map(|a| a.0.label()).collect();
-    c.text(&names.join(" · "), R::new(560, 570, W - 616, 24), f.small, FAINT, RIGHT);
+    c.text(&names.join(" · "), R::new(560, 570, W - 616, 24), f.small, th().faint, RIGHT);
 }
 
 /// Writes the PNG; with a window handle, also copies the image to the clipboard.

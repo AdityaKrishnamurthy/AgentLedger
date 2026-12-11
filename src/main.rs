@@ -12,6 +12,7 @@ mod pricing;
 mod scan;
 mod setup;
 mod store;
+mod theme;
 mod time;
 mod trash;
 mod ui;
