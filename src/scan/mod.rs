@@ -10,6 +10,7 @@ pub mod claude;
 pub mod codex;
 pub mod gemini;
 pub mod opencode;
+pub mod proto;
 
 use crate::model::{Provider, Session};
 use crate::pricing::Pricing;
@@ -101,11 +102,20 @@ pub fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Calls `f` with each line of a file. One buffer is reused for the whole
-/// file, so even multi-megabyte lines cost a single allocation.
-pub fn for_each_line(path: &Path, mut f: impl FnMut(&str)) {
+/// Calls `f` with each line of a file (`.zst` files are decompressed on the
+/// fly). One buffer is reused for the whole file, so even multi-megabyte
+/// lines cost a single allocation.
+pub fn for_each_line(path: &Path, f: impl FnMut(&str)) {
     let Ok(file) = fs::File::open(path) else { return };
-    let mut r = BufReader::with_capacity(64 * 1024, file);
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zst")) {
+        let Ok(dec) = ruzstd::decoding::StreamingDecoder::new(file) else { return };
+        lines_of(BufReader::with_capacity(64 * 1024, dec), f);
+    } else {
+        lines_of(BufReader::with_capacity(64 * 1024, file), f);
+    }
+}
+
+fn lines_of(mut r: impl BufRead, mut f: impl FnMut(&str)) {
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -178,7 +188,7 @@ struct CacheEntryOut<'a> {
     session: Option<&'a Session>,
 }
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 pub fn scan_all() -> ScanResult {
     let started = Instant::now();

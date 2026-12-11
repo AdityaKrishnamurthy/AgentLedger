@@ -1,6 +1,7 @@
 //! Codex (CLI, desktop app, VS Code, and wrappers such as T3 Code that run
 //! the Codex app server): `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` plus
-//! `~/.codex/archived_sessions`. The `originator` field names the client.
+//! `~/.codex/archived_sessions`, including zstd-compressed `.jsonl.zst`
+//! rollouts. The `originator` field names the client.
 
 use super::{for_each_line, stamp_of, walk, Job, Kind};
 use crate::model::{clean_title, norm_folder, Bucket, Provider, Session, Usage};
@@ -13,8 +14,11 @@ use std::path::Path;
 
 pub fn jobs(home: &Path, out: &mut Vec<Job>) {
     let mut files = Vec::new();
-    walk(&home.join(".codex").join("sessions"), ".jsonl", &mut files);
-    walk(&home.join(".codex").join("archived_sessions"), ".jsonl", &mut files);
+    for dir in ["sessions", "archived_sessions"] {
+        walk(&home.join(".codex").join(dir), ".jsonl", &mut files);
+        // Newer Codex builds compress finished rollouts.
+        walk(&home.join(".codex").join(dir), ".jsonl.zst", &mut files);
+    }
     for f in files {
         let stamp = stamp_of(std::slice::from_ref(&f));
         out.push(Job { key: f.clone(), files: vec![f], stamp, kind: Kind::Codex });
@@ -243,6 +247,7 @@ pub fn parse(job: &Job) -> Option<Session> {
         buckets,
         tracks_tokens: true,
         messages: st.messages,
+        db: None,
     })
 }
 

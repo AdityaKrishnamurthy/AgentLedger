@@ -14,6 +14,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 png = "0.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
+ruzstd = "0.9.1"
 
 [dependencies.windows-sys]
 version = "0.61"

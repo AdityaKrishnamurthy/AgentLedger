@@ -9,17 +9,22 @@ pub enum Provider {
     ClaudeCode,
     Codex,
     OpenCode,
-    GeminiCli,
     Antigravity,
+    AntigravityCli,
+    GeminiCli,
 }
 
+/// How many providers there are; per-provider arrays use this length.
+pub const PROVIDERS: usize = 6;
+
 impl Provider {
-    pub const ALL: [Provider; 5] = [
+    pub const ALL: [Provider; PROVIDERS] = [
         Provider::ClaudeCode,
         Provider::Codex,
         Provider::OpenCode,
-        Provider::GeminiCli,
         Provider::Antigravity,
+        Provider::AntigravityCli,
+        Provider::GeminiCli,
     ];
 
     pub fn label(self) -> &'static str {
@@ -27,8 +32,9 @@ impl Provider {
             Provider::ClaudeCode => "Claude Code",
             Provider::Codex => "Codex",
             Provider::OpenCode => "OpenCode",
-            Provider::GeminiCli => "Gemini CLI",
             Provider::Antigravity => "Antigravity",
+            Provider::AntigravityCli => "Antigravity CLI",
+            Provider::GeminiCli => "Gemini CLI",
         }
     }
 
@@ -38,8 +44,9 @@ impl Provider {
             Provider::ClaudeCode => 0xFFE08A5E,
             Provider::Codex => 0xFF3FBF94,
             Provider::OpenCode => 0xFFD9B44A,
-            Provider::GeminiCli => 0xFF5E92F0,
             Provider::Antigravity => 0xFFA987F0,
+            Provider::AntigravityCli => 0xFF5E92F0,
+            Provider::GeminiCli => 0xFF4CB8D6,
         }
     }
 
@@ -122,14 +129,27 @@ pub struct Session {
     /// session lives inside another app's database and must be deleted there.
     pub paths: Vec<PathBuf>,
     pub buckets: Vec<Bucket>,
-    /// False when the tool keeps no readable token counts (Antigravity).
+    /// False when the tool keeps no readable token counts.
     pub tracks_tokens: bool,
     pub messages: u32,
+    /// Set when the session also lives in an app's database, which has to be
+    /// told about the delete as well as (or instead of) moving `paths`.
+    #[serde(default)]
+    pub db: Option<DbRef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum DbRef {
+    /// Rows in each listed `conversation_summaries.db`, keyed by conversation id.
+    Antigravity { summaries: Vec<PathBuf> },
+    /// Deleted through `opencode session delete <id>`, so OpenCode keeps its
+    /// own tables consistent.
+    OpenCode,
 }
 
 impl Session {
     pub fn deletable(&self) -> bool {
-        !self.paths.is_empty()
+        !self.paths.is_empty() || self.db.is_some()
     }
 
     /// Written to in the last ten minutes: probably still open, so never deleted.

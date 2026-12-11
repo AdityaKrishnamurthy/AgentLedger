@@ -152,7 +152,7 @@ pub struct Agg {
 pub struct Bar {
     pub from: i32,
     pub to: i32,
-    pub tokens: [u64; 5],
+    pub tokens: [u64; crate::model::PROVIDERS],
     pub cost: f64,
 }
 
@@ -170,7 +170,7 @@ pub struct Derived {
     pub folders: Vec<FolderAgg>,
     pub models: Vec<ModelAgg>,
     /// Per agent, before the agent and client filters (for the sidebar).
-    pub providers: [Agg; 5],
+    pub providers: [Agg; crate::model::PROVIDERS],
     pub all: Agg,
     /// Clients within the agent filter, before the client filter.
     pub clients: Vec<(String, u32)>,
@@ -388,6 +388,7 @@ mod tests {
             }],
             tracks_tokens: true,
             messages: 1,
+            db: None,
         }
     }
 

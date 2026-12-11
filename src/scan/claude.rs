@@ -46,6 +46,8 @@ struct Line<'a> {
     meta: Option<bool>,
     #[serde(borrow)]
     message: Option<Msg<'a>>,
+    #[serde(rename = "requestId", borrow)]
+    request_id: Option<Cow<'a, str>>,
     #[serde(rename = "customTitle")]
     custom_title: Option<String>,
     #[serde(rename = "aiTitle")]
@@ -76,6 +78,46 @@ struct CUsage {
     cache_read_input_tokens: u64,
     cache_creation: Option<CacheCreation>,
     output_tokens_details: Option<OutDetails>,
+    /// Advisor calls made inside the turn, billed on their own model.
+    #[serde(default)]
+    iterations: Vec<Iteration>,
+}
+
+#[derive(Deserialize, Default)]
+struct Iteration {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    cache_creation: Option<CacheCreation>,
+}
+
+fn split_writes(total: u64, c: &Option<CacheCreation>) -> (u64, u64) {
+    match c {
+        Some(c) if c.ephemeral_5m_input_tokens + c.ephemeral_1h_input_tokens > 0 => {
+            (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens)
+        }
+        _ => (total, 0),
+    }
+}
+
+/// Repeated lines for one message can show usage growing as it streams, so
+/// each channel keeps its largest value.
+fn merge_max(a: &mut Usage, b: &Usage) {
+    a.input = a.input.max(b.input);
+    a.output = a.output.max(b.output);
+    a.cache_read = a.cache_read.max(b.cache_read);
+    a.cache_write = a.cache_write.max(b.cache_write);
+    a.cache_write_1h = a.cache_write_1h.max(b.cache_write_1h);
+    a.reasoning = a.reasoning.max(b.reasoning);
 }
 
 #[derive(Deserialize, Default)]
@@ -103,12 +145,21 @@ struct State {
     started: i64,
     updated: i64,
     /// Claude Code writes one line per content block, all carrying the same
-    /// message id and usage, so usage is keyed by id and counted once.
+    /// message id, request id and usage, so usage is keyed by both and counted once.
     usage: HashMap<String, (i32, String, Usage)>,
     anon: u32,
 }
 
 impl State {
+    fn add_usage(&mut self, key: String, day: i32, model: &str, u: Usage) {
+        match self.usage.get_mut(&key) {
+            Some(e) => merge_max(&mut e.2, &u),
+            None => {
+                self.usage.insert(key, (day, model.to_string(), u));
+            }
+        }
+    }
+
     fn line(&mut self, l: &str, main: bool) {
         let wanted = l.contains("\"usage\"")
             || l.contains("\"type\":\"user\"")
@@ -160,29 +211,40 @@ impl State {
                 if model == "<synthetic>" {
                     return;
                 }
-                let (w5, w1h) = match &u.cache_creation {
-                    Some(c) if c.ephemeral_5m_input_tokens + c.ephemeral_1h_input_tokens > 0 => {
-                        (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens)
-                    }
-                    _ => (u.cache_creation_input_tokens, 0),
-                };
+                let (w5, w1h) = split_writes(u.cache_creation_input_tokens, &u.cache_creation);
                 let usage = Usage {
                     input: u.input_tokens,
                     output: u.output_tokens,
                     cache_read: u.cache_read_input_tokens,
                     cache_write: w5,
                     cache_write_1h: w1h,
-                    reasoning: u.output_tokens_details.map_or(0, |d| d.thinking_tokens),
+                    reasoning: u.output_tokens_details.as_ref().map_or(0, |d| d.thinking_tokens),
                 };
-                let key = match msg.id {
-                    Some(id) => id.into_owned(),
-                    None => {
+                // Same key as Claude Code's own accounting: message id plus request id.
+                let key = match (msg.id.as_deref(), v.request_id.as_deref()) {
+                    (None, None) => {
                         self.anon += 1;
                         format!("#{}", self.anon)
                     }
+                    (id, req) => format!("{}:{}", id.unwrap_or(""), req.unwrap_or("")),
                 };
                 let day = local_day(ts.unwrap_or(self.updated));
-                self.usage.insert(key, (day, model.to_string(), usage));
+                for (i, it) in u.iterations.iter().enumerate() {
+                    if it.kind != "advisor_message" || it.model.is_empty() || it.model == "<synthetic>" {
+                        continue;
+                    }
+                    let (a5, a1h) = split_writes(it.cache_creation_input_tokens, &it.cache_creation);
+                    let au = Usage {
+                        input: it.input_tokens,
+                        output: it.output_tokens,
+                        cache_read: it.cache_read_input_tokens,
+                        cache_write: a5,
+                        cache_write_1h: a1h,
+                        reasoning: 0,
+                    };
+                    self.add_usage(format!("{key}:advisor:{i}"), day, &it.model, au);
+                }
+                self.add_usage(key, day, model, usage);
             }
             _ => {}
         }
@@ -299,6 +361,7 @@ pub fn parse(job: &Job) -> Option<Session> {
         buckets,
         tracks_tokens: true,
         messages,
+        db: None,
     })
 }
 
@@ -323,9 +386,22 @@ mod tests {
         let a = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":50,"output_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":40,"ephemeral_1h_input_tokens":60}}}}"#;
         st.line(a, true);
         st.line(a, true);
-        let u = &st.usage["m1"].2;
+        let u = &st.usage["m1:"].2;
         assert_eq!(st.usage.len(), 1);
         assert_eq!((u.input, u.output, u.cache_read, u.cache_write, u.cache_write_1h), (2, 10, 50, 40, 60));
+    }
+
+    #[test]
+    fn keeps_the_largest_usage_per_request_and_counts_advisors() {
+        let mut st = State::default();
+        let early = r#"{"type":"assistant","requestId":"r1","timestamp":"2026-12-01T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":5,"output_tokens":1}}}"#;
+        let late = r#"{"type":"assistant","requestId":"r1","timestamp":"2026-12-01T10:00:01Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":5,"output_tokens":90,"iterations":[{"type":"advisor_message","model":"claude-fable-5-2","input_tokens":7,"output_tokens":3}]}}}"#;
+        st.line(early, true);
+        st.line(late, true);
+        st.line(early, true);
+        assert_eq!(st.usage["m1:r1"].2.output, 90);
+        assert_eq!(st.usage["m1:r1:advisor:0"].1, "claude-fable-5-2");
+        assert_eq!(st.usage.len(), 2);
     }
 
     #[test]

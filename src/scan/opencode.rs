@@ -1,6 +1,6 @@
 //! OpenCode: one SQLite database, `~/.local/share/opencode/opencode.db`.
-//! Opened read-only. Sessions stay managed by OpenCode (no delete here),
-//! because removing rows from a live app's database could corrupt it.
+//! Opened read-only. Deleting goes through `opencode session delete`, so
+//! OpenCode itself keeps its tables consistent.
 
 use crate::model::{clean_title, norm_folder, Bucket, Provider, Session, Usage};
 use crate::time::local_day;
@@ -186,6 +186,7 @@ pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
             buckets: b,
             tracks_tokens: true,
             messages: messages.get(&r.id).copied().unwrap_or(0),
+            db: Some(crate::model::DbRef::OpenCode),
         });
     }
     Ok(out)

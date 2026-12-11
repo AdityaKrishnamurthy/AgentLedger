@@ -161,5 +161,6 @@ pub fn parse(job: &Job) -> Option<Session> {
         buckets,
         tracks_tokens: true,
         messages,
+        db: None,
     })
 }
