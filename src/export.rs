@@ -2,14 +2,13 @@
 //! also placed on the clipboard. Drawn strip by strip like the window and
 //! streamed straight into the PNG encoder, so exporting stays light too.
 
-use crate::canvas::{alpha, font, Canvas, R, CENTER, LEFT, RIGHT};
+use crate::canvas::{alpha, font, Canvas, Font, R, CENTER, LEFT, RIGHT};
 use crate::fmt;
 use crate::model::Provider;
 use crate::theme::th;
 use std::io::Write;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
-use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HFONT};
 
 pub struct Card {
     pub range: String,
@@ -55,15 +54,15 @@ pub const H: i32 = 630;
 pub const ZOOM: i32 = 2;
 
 struct Fonts {
-    hero: HFONT,
-    unit: HFONT,
-    lead: HFONT,
-    lead_sb: HFONT,
-    stat: HFONT,
-    name: HFONT,
-    body: HFONT,
-    small: HFONT,
-    cap: HFONT,
+    hero: Font,
+    unit: Font,
+    lead: Font,
+    lead_sb: Font,
+    stat: Font,
+    name: Font,
+    body: Font,
+    small: Font,
+    cap: Font,
 }
 
 impl Fonts {
@@ -79,16 +78,6 @@ impl Fonts {
             body: font(18.0 * z, 400, f.text),
             small: font(15.0 * z, 400, f.text),
             cap: font(13.0 * z, 600, f.small),
-        }
-    }
-}
-
-impl Drop for Fonts {
-    fn drop(&mut self) {
-        for f in [self.hero, self.unit, self.lead, self.lead_sb, self.stat, self.name, self.body, self.small, self.cap] {
-            unsafe {
-                DeleteObject(f);
-            }
         }
     }
 }

@@ -1,13 +1,12 @@
 //! A tiny software canvas. Shapes are rasterised straight into a 32-bit DIB
-//! with analytic anti-aliasing; text goes through GDI with greyscale
-//! smoothing, which stays crisp on dark backgrounds where ClearType fringes.
+//! with analytic anti-aliasing; text goes through DirectWrite (see `text`).
 //!
 //! The canvas is a horizontal *strip*, not a full frame: a frame is drawn
 //! strip by strip and each strip is blitted to the window. Drawing code uses
 //! window coordinates and never needs to know; the canvas offsets and clips.
 //! This keeps the back buffer near half a megabyte even on 4K screens.
 
-use windows_sys::Win32::Foundation::{RECT, SIZE};
+pub use crate::text::Font;
 use windows_sys::Win32::Graphics::Gdi::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,28 +262,27 @@ impl Canvas {
         self.rrect(R::new(cx - radius, cy - radius, radius * 2, radius * 2), radius as f32, c);
     }
 
-    pub fn text(&mut self, s: &str, r: R, font: HFONT, c: u32, fmt: u32) {
+    pub fn text(&mut self, s: &str, r: R, font: Font, c: u32, fmt: u32) {
         let r = self.z(r);
-        if s.is_empty() || !self.visible(&r) {
+        if s.is_empty() || !self.visible(&r) || self.px.is_null() {
             return;
         }
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut rc = RECT { left: r.x, top: r.y - self.oy, right: r.right(), bottom: r.bottom() - self.oy };
-        unsafe {
-            SelectObject(self.dc, font);
-            SetTextColor(self.dc, colorref(c));
-            DrawTextW(self.dc, w.as_ptr(), w.len() as i32, &mut rc, fmt | DT_NOPREFIX | DT_SINGLELINE);
-        }
+        unsafe { GdiFlush() };
+        let cl = self.clip;
+        crate::text::draw(
+            self.dc as *mut _,
+            (r.x, r.y - self.oy, r.w, r.h),
+            (cl.x, cl.y - self.oy, cl.w, cl.h),
+            s,
+            font,
+            c,
+            fmt | DT_SINGLELINE,
+            self.zoom == 1,
+        );
     }
 
-    pub fn measure(&self, s: &str, font: HFONT) -> i32 {
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        unsafe {
-            SelectObject(self.dc, font);
-            GetTextExtentPoint32W(self.dc, w.as_ptr(), w.len() as i32, &mut sz);
-        }
-        sz.cx / self.zoom
+    pub fn measure(&self, s: &str, font: Font) -> i32 {
+        (crate::text::measure(s, font) + self.zoom - 1) / self.zoom
     }
 
     /// Copies the strip to `dst` at its window position.
@@ -320,7 +318,13 @@ pub const RIGHT: u32 = DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS;
 pub const CENTER: u32 = DT_CENTER | DT_VCENTER;
 pub const PATH: u32 = DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS;
 
-pub fn font(px: f32, weight: i32, face: &str) -> HFONT {
+/// A DirectWrite font for canvas text.
+pub fn font(px: f32, weight: i32, face: &str) -> Font {
+    crate::text::font(px, weight, face)
+}
+
+/// A GDI font, only for the native edit boxes.
+pub fn gdi_font(px: f32, weight: i32, face: &str) -> HFONT {
     let f: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
     unsafe {
         CreateFontW(
@@ -335,7 +339,7 @@ pub fn font(px: f32, weight: i32, face: &str) -> HFONT {
             DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            ANTIALIASED_QUALITY as u32,
+            CLEARTYPE_QUALITY as u32,
             DEFAULT_PITCH as u32,
             f.as_ptr(),
         )
@@ -344,55 +348,41 @@ pub fn font(px: f32, weight: i32, face: &str) -> HFONT {
 
 /// Every font the UI uses, rebuilt when the DPI changes.
 pub struct Fonts {
-    pub body: HFONT,
-    pub body_md: HFONT,
-    pub body_sb: HFONT,
-    pub small: HFONT,
-    pub small_md: HFONT,
-    pub tiny: HFONT,
-    pub cap: HFONT,
-    pub h1: HFONT,
-    pub num: HFONT,
-    pub icon: HFONT,
-    pub icon_sm: HFONT,
+    pub body: Font,
+    pub body_md: Font,
+    pub body_sb: Font,
+    pub small: Font,
+    pub small_md: Font,
+    pub tiny: Font,
+    pub cap: Font,
+    pub h1: Font,
+    pub num: Font,
+    pub icon: Font,
+    pub icon_sm: Font,
+    /// For the native edit boxes.
+    pub edit: HFONT,
 }
 
 pub const UI_FACE: &str = "Segoe UI";
-pub const ICON_FACE: &str = "Segoe MDL2 Assets";
 
 /// Windows 11's UI font comes in optical sizes: a Small cut for captions, Text
 /// for body copy and Display for big numbers. Falls back to Segoe UI on
-/// Windows 10.
+/// Windows 10 (DirectWrite does the fallback).
 pub struct Faces {
     pub small: &'static str,
     pub text: &'static str,
     pub display: &'static str,
+    pub icons: &'static str,
 }
 
 pub fn faces() -> &'static Faces {
     static F: std::sync::OnceLock<Faces> = std::sync::OnceLock::new();
-    F.get_or_init(|| {
-        if installed("Segoe UI Variable Text") {
-            Faces { small: "Segoe UI Variable Small", text: "Segoe UI Variable Text", display: "Segoe UI Variable Display" }
-        } else {
-            Faces { small: UI_FACE, text: UI_FACE, display: UI_FACE }
-        }
+    F.get_or_init(|| Faces {
+        small: "Segoe UI Variable Small",
+        text: "Segoe UI Variable Text",
+        display: "Segoe UI Variable Display",
+        icons: if crate::text::has_family("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" },
     })
-}
-
-/// True if GDI gives back the face asked for rather than a substitute.
-fn installed(face: &str) -> bool {
-    unsafe {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
-        let f = font(16.0, 400, face);
-        let old = SelectObject(dc, f);
-        let mut buf = [0u16; 64];
-        let n = GetTextFaceW(dc, buf.len() as i32, buf.as_mut_ptr());
-        SelectObject(dc, old);
-        DeleteObject(f);
-        DeleteDC(dc);
-        n > 0 && String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)]).eq_ignore_ascii_case(face)
-    }
 }
 
 impl Fonts {
@@ -404,25 +394,21 @@ impl Fonts {
             body_sb: font(14.0 * s, 600, f.text),
             small: font(12.5 * s, 400, f.text),
             small_md: font(12.5 * s, 600, f.text),
-            tiny: font(11.5 * s, 400, f.small),
+            tiny: font(12.0 * s, 400, f.small),
             cap: font(11.0 * s, 600, f.small),
             h1: font(22.0 * s, 600, f.display),
             num: font(28.0 * s, 600, f.display),
-            icon: font(15.0 * s, 400, ICON_FACE),
-            icon_sm: font(11.0 * s, 400, ICON_FACE),
+            icon: font(15.0 * s, 400, f.icons),
+            icon_sm: font(12.0 * s, 400, f.icons),
+            edit: gdi_font(14.0 * s, 400, if crate::text::has_family(f.text) { f.text } else { UI_FACE }),
         }
     }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [
-            self.body, self.body_md, self.body_sb, self.small, self.small_md, self.tiny, self.cap, self.h1,
-            self.num, self.icon, self.icon_sm,
-        ] {
-            unsafe {
-                DeleteObject(f);
-            }
+        unsafe {
+            DeleteObject(self.edit);
         }
     }
 }

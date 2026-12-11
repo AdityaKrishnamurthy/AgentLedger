@@ -85,19 +85,19 @@ pub fn build(base: Base, accent: Option<u32>) -> Theme {
     let (dark, bg, side, card, line, hover, sel, field, text, dim, faint, default_accent) = match base {
         Base::Midnight => (
             true, 0xFF0D0F13, 0xFF12141A, 0xFF161920, 0xFF242833, 0xFF1C2029, 0xFF262C3A, 0xFF1A1E26,
-            0xFFE8EAEF, 0xFFA3AAB7, 0xFF6E7582, 0xFF8EA6FF,
+            0xFFECEEF2, 0xFFB4BAC6, 0xFF858C9A, 0xFF8EA6FF,
         ),
         Base::Graphite => (
             true, 0xFF141414, 0xFF1A1A1A, 0xFF1F1F1F, 0xFF2E2E2E, 0xFF262626, 0xFF313131, 0xFF232323,
-            0xFFEDEDED, 0xFFAAAAAA, 0xFF767676, 0xFF2EB8A6,
+            0xFFF0F0F0, 0xFFBABABA, 0xFF8C8C8C, 0xFF2EB8A6,
         ),
         Base::Light => (
             false, 0xFFF5F6F8, 0xFFECEEF2, 0xFFFFFFFF, 0xFFDDE1E8, 0xFFEEF1F5, 0xFFE2E7F0, 0xFFFFFFFF,
-            0xFF171A21, 0xFF4A5261, 0xFF7C8494, 0xFF4F6BED,
+            0xFF12151B, 0xFF434B59, 0xFF677083, 0xFF4F6BED,
         ),
         Base::Sand => (
             false, 0xFFF6F2EA, 0xFFEEE8DC, 0xFFFFFCF6, 0xFFE2DACB, 0xFFF1EBDF, 0xFFE8DFCE, 0xFFFFFCF6,
-            0xFF2A241B, 0xFF5E5545, 0xFF8C826F, 0xFFC0603A,
+            0xFF231E16, 0xFF574E3F, 0xFF776D5B, 0xFFC0603A,
         ),
     };
     let accent = accent.unwrap_or(default_accent) | 0xFF00_0000;

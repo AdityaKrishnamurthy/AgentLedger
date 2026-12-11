@@ -468,7 +468,7 @@ impl App {
         self.fonts = Fonts::new(self.scale);
         for h in [self.search, self.from_edit, self.to_edit] {
             unsafe {
-                SendMessageW(h, WM_SETFONT, self.fonts.body as usize, 1);
+                SendMessageW(h, WM_SETFONT, self.fonts.edit as usize, 1);
             }
         }
         self.layout_edits();
