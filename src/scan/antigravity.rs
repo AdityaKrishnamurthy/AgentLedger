@@ -348,8 +348,12 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
             let model = calls.names.get(&c.model).cloned().unwrap_or_else(|| "gemini".to_string());
             per.entry((local_day(ts), model)).or_default().add(&c.usage);
         }
-        if started == i64::MAX {
-            started = s.modified;
+        if updated <= 0 {
+            // The summary had no time and there were no calls: use the files'.
+            updated = paths.iter().filter_map(|p| mtime(p)).max().unwrap_or(0);
+        }
+        if started == i64::MAX || started <= 0 {
+            started = updated;
         }
         let mut buckets: Vec<Bucket> = per
             .into_iter()
@@ -442,4 +446,9 @@ mod tests {
         let u = super::usage_of(&m);
         assert_eq!((u.input, u.output, u.cache_read, u.reasoning), (100, 60, 900, 40));
     }
+}
+
+fn mtime(p: &Path) -> Option<i64> {
+    let t = std::fs::metadata(p).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
 }

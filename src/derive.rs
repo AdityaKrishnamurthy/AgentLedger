@@ -83,6 +83,8 @@ pub fn bounds(kind: RangeKind, custom: (i32, i32), today: i32, sessions: &[Sessi
                         .map(|b| b.day)
                         .unwrap_or_else(|| crate::time::local_day(s.started))
                 })
+                // A missing timestamp must not stretch "All" back to 1970.
+                .filter(|d| *d > 0)
                 .min()
                 .unwrap_or(today - 29);
             (first.min(today - 6), today)
