@@ -409,6 +409,32 @@ mod tests {
     }
 
     #[test]
+    fn forget_removes_only_that_conversation() {
+        let dir = std::env::temp_dir().join(format!("al-forget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("conversation_summaries.db");
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text, title text);
+             INSERT INTO conversation_summaries VALUES ('a', 'keep'), ('b', 'drop');",
+        )
+        .unwrap();
+        drop(c);
+        super::forget("b", &[db.clone()]).unwrap();
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let left: Vec<String> = c
+            .prepare("SELECT conversation_id FROM conversation_summaries")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, vec!["a".to_string()]);
+    }
+
+    #[test]
     fn usage_takes_the_larger_output_and_caps_reasoning() {
         // {2: 100, 3: 5, 5: 900, 9: 40, 10: 20}
         let b = [0x10, 100, 0x18, 5, 0x28, 0x84, 0x07, 0x48, 40, 0x50, 20];

@@ -29,3 +29,34 @@ pub fn recycle(paths: &[PathBuf]) -> Result<(), String> {
         Ok(())
     }
 }
+
+/// Deletes an OpenCode session through OpenCode's own CLI, so it keeps its
+/// tables (messages, parts, sub-sessions) consistent.
+pub fn opencode_delete(id: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(format!("Unexpected OpenCode session id: {id}"));
+    }
+    // `opencode` is an npm .cmd shim, so it has to go through cmd.
+    let out = std::process::Command::new("cmd")
+        .args(["/d", "/c", "opencode", "session", "delete", id])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|e| format!("Couldn't run OpenCode: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("unknown error");
+        Err(format!("OpenCode couldn't delete the session: {}", line.trim()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn refuses_odd_opencode_ids() {
+        assert!(super::opencode_delete("ses_1 & del x").is_err());
+        assert!(super::opencode_delete("").is_err());
+    }
+}
