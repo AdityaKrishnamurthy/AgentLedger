@@ -68,10 +68,11 @@ The scanner never opens credential files (`auth.json`, `.credentials.json`, OAut
 - Themes: Midnight and Graphite (dark), Light and Sand, with six accent colours or any custom colour. The sun/moon button switches between light and dark.
 - **Restart as administrator** (gear menu) relaunches through the UAC prompt, for session files another account or an elevated agent wrote
 - Text is drawn with DirectWrite (ClearType, gamma-correct) in Segoe UI Variable on Windows 11, Segoe UI on Windows 10
-- **Export image** saves the usage card as a 2400×1260 PNG (2× of 1200×630) and copies it to the clipboard
+- **Export image** opens a dialog for the card's date range (current view, 7/30/90 days, 1 year, all time), which agents appear, and whether cost and top models show. It saves a 2400×1260 PNG (2× of 1200×630) and copies it to the clipboard. The choices are remembered.
+- Scrolling eases instead of jumping. Rendered labels are cached and each frame is shown in one copy, so the window stays smooth while scrolling and hovering.
 - Command line:
   - `agent-ledger --json --range 6m` prints a JSON summary
-  - `agent-ledger --card usage.png` saves the card without opening the window
+  - `agent-ledger --card usage.png` saves the card without opening the window (`--no-cost`, `--no-models` leave those off)
 
 ### Keyboard
 
