@@ -18,6 +18,7 @@ Usage:
 Options:
   --range 1m|2m|3m|6m|1y|all        date range (default 3m)
   --from YYYY-MM-DD --to YYYY-MM-DD custom range
+  --no-cost --no-models             leave cost or top models off the card
 ";
 
 fn attach_console() {
@@ -49,7 +50,9 @@ pub fn run(args: &[String]) {
         &Filter { from, to, provider: None, client: None, query: "", sort: SortKey::Tokens, desc: true },
     );
     if let Some(path) = value("--card") {
-        let card = crate::export::card_from(&d, "All agents".to_string(), None);
+        let cost = !args.iter().any(|a| a == "--no-cost");
+        let models = !args.iter().any(|a| a == "--no-models");
+        let card = crate::export::card_from(&d, &scan.sessions, "All agents".to_string(), &crate::model::Provider::ALL, cost, models);
         match crate::export::save(std::path::Path::new(path), &card, None) {
             Ok(()) => println!("Saved {path}"),
             Err(e) => eprintln!("Couldn't save {path}: {e}"),

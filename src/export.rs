@@ -21,29 +21,70 @@ pub struct Card {
     pub agents: Vec<(Provider, u64, f64)>,
     pub models: Vec<(String, u64)>,
     pub bars: Vec<[u64; crate::model::PROVIDERS]>,
+    pub show_cost: bool,
 }
 
-pub fn card_from(d: &crate::derive::Derived, scope: String, only: Option<Provider>) -> Card {
+/// Builds the card from a derived view, keeping only the agents in `shown`.
+pub fn card_from(d: &crate::derive::Derived, sessions: &[crate::model::Session], scope: String, shown: &[Provider], show_cost: bool, show_models: bool) -> Card {
+    let keep = |p: Provider| shown.contains(&p);
+    let mut per = [(0u64, 0f64); crate::model::PROVIDERS];
+    let mut folders = std::collections::HashSet::new();
+    let mut days = std::collections::HashSet::new();
+    let mut count = 0;
+    for r in &d.rows {
+        let s = &sessions[r.idx];
+        if !keep(s.provider) {
+            continue;
+        }
+        count += 1;
+        folders.insert(s.folder.as_str());
+        per[s.provider.index()].0 += r.usage.total();
+        per[s.provider.index()].1 += r.cost;
+        for b in &s.buckets {
+            if b.day >= d.from && b.day <= d.to && b.usage.total() > 0 {
+                days.insert(b.day);
+            }
+        }
+    }
+    let mut agents: Vec<(Provider, u64, f64)> =
+        Provider::ALL.iter().filter(|p| keep(**p) && per[p.index()].0 > 0).map(|p| (*p, per[p.index()].0, per[p.index()].1)).collect();
+    agents.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut models: Vec<(String, u64)> = Vec::new();
+    if show_models {
+        for m in d.models.iter().filter(|m| keep(m.provider)) {
+            let name = fmt::model(&m.model);
+            match models.iter_mut().find(|x| x.0 == name) {
+                Some(x) => x.1 += m.usage.total(),
+                None => models.push((name, m.usage.total())),
+            }
+        }
+        models.sort_by(|a, b| b.1.cmp(&a.1));
+        models.truncate(3);
+    }
     Card {
         range: format!("{} – {}", crate::time::fmt_day(d.from), crate::time::fmt_day(d.to)),
         scope,
-        tokens: d.total.total(),
-        cost: d.cost,
-        sessions: d.rows.len(),
-        folders: d.folders.len(),
-        active_days: d.active_days,
-        agents: {
-            // Biggest first: the card has room for four.
-            let mut v: Vec<(Provider, u64, f64)> = Provider::ALL
-                .iter()
-                .filter(|p| d.providers[p.index()].usage.total() > 0 && only.is_none_or(|x| x == **p))
-                .map(|p| (*p, d.providers[p.index()].usage.total(), d.providers[p.index()].cost))
-                .collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
-            v
-        },
-        models: d.models.iter().take(3).map(|m| (fmt::model(&m.model), m.usage.total())).collect(),
-        bars: d.bars.iter().map(|b| b.tokens).collect(),
+        tokens: agents.iter().map(|a| a.1).sum(),
+        cost: agents.iter().map(|a| a.2).sum(),
+        sessions: count,
+        folders: folders.len(),
+        active_days: days.len() as u32,
+        agents,
+        models,
+        bars: d
+            .bars
+            .iter()
+            .map(|b| {
+                let mut t = b.tokens;
+                for p in Provider::ALL {
+                    if !keep(p) {
+                        t[p.index()] = 0;
+                    }
+                }
+                t
+            })
+            .collect(),
+        show_cost,
     }
 }
 
@@ -107,12 +148,18 @@ fn draw(c: &mut Canvas, f: &Fonts, card: &Card) {
     let hw = c.measure(&hero, f.hero);
     c.text(&hero, R::new(50, 108, hw + 10, 130), f.hero, th().text, LEFT);
     c.text("tokens", R::new(50 + hw + 18, 172, 200, 46), f.unit, th().dim, LEFT);
-    let lw = c.measure("≈ ", f.lead);
-    let cost = fmt::cost(card.cost);
-    let cw = c.measure(&cost, f.lead_sb);
-    c.text("≈ ", R::new(56, 238, lw + 2, 40), f.lead, th().dim, LEFT);
-    c.text(&cost, R::new(56 + lw, 238, cw + 4, 40), f.lead_sb, th().good, LEFT);
-    c.text("at API list prices", R::new(56 + lw + cw + 10, 238, 400, 40), f.lead, th().dim, LEFT);
+    if card.show_cost {
+        let lw = c.measure("≈ ", f.lead);
+        let cost = fmt::cost(card.cost);
+        let cw = c.measure(&cost, f.lead_sb);
+        c.text("≈ ", R::new(56, 238, lw + 2, 40), f.lead, th().dim, LEFT);
+        c.text(&cost, R::new(56 + lw, 238, cw + 4, 40), f.lead_sb, th().good, LEFT);
+        c.text("at API list prices", R::new(56 + lw + cw + 10, 238, 400, 40), f.lead, th().dim, LEFT);
+    } else {
+        let n = card.agents.len();
+        let line = format!("across {}", if n == 1 { "1 agent".to_string() } else { format!("{n} agents") });
+        c.text(&line, R::new(56, 238, 600, 40), f.lead, th().dim, LEFT);
+    }
 
     // Stats.
     let avg = if card.active_days > 0 { card.tokens / card.active_days as u64 } else { 0 };
@@ -137,7 +184,8 @@ fn draw(c: &mut Canvas, f: &Fonts, card: &Card) {
     for (p, t, cost) in card.agents.iter().take(4) {
         c.circle(rx + 6, y + 14, 6, p.color());
         c.text(p.label(), R::new(rx + 22, y, 220, 28), f.body, th().text, LEFT);
-        c.text(&format!("{} · {}", fmt::tokens(*t), fmt::cost(*cost)), R::new(rx + 200, y, rw - 200, 28), f.body, th().dim, RIGHT);
+        let v = if card.show_cost { format!("{} · {}", fmt::tokens(*t), fmt::cost(*cost)) } else { fmt::tokens(*t) };
+        c.text(&v, R::new(rx + 200, y, rw - 200, 28), f.body, th().dim, RIGHT);
         c.rrect(R::new(rx, y + 34, rw, 6), 3.0, alpha(th().line, 255));
         let fw = ((*t as f64 / total as f64) * rw as f64).round().max(6.0) as i32;
         c.rrect(R::new(rx, y + 34, fw, 6), 3.0, p.color());

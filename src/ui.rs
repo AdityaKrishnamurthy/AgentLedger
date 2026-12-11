@@ -25,6 +25,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_SCAN_DONE: u32 = WM_APP + 1;
 const TIMER_TOAST: usize = 1;
+const TIMER_SCROLL: usize = 2;
+/// Time constant of the scroll easing: about 95% of the way in 3x this.
+const SCROLL_TAU_MS: f32 = 55.0;
 const ID_SEARCH: usize = 101;
 const ID_FROM: usize = 102;
 const ID_TO: usize = 103;
@@ -83,6 +86,58 @@ pub enum Tab {
     Models,
 }
 
+/// Date range of the exported card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+enum ExportRange {
+    #[default]
+    View,
+    Week,
+    Month,
+    Quarter,
+    Year,
+    All,
+}
+
+impl ExportRange {
+    const ALL: [ExportRange; 6] = [ExportRange::View, ExportRange::Week, ExportRange::Month, ExportRange::Quarter, ExportRange::Year, ExportRange::All];
+    fn label(self) -> &'static str {
+        match self {
+            ExportRange::View => "Current view",
+            ExportRange::Week => "7 days",
+            ExportRange::Month => "30 days",
+            ExportRange::Quarter => "90 days",
+            ExportRange::Year => "1 year",
+            ExportRange::All => "All time",
+        }
+    }
+    fn days(self) -> i32 {
+        match self {
+            ExportRange::Week => 7,
+            ExportRange::Month => 30,
+            ExportRange::Quarter => 90,
+            ExportRange::Year => 365,
+            _ => 0,
+        }
+    }
+}
+
+/// What the share card shows; remembered between exports.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct ExportOpts {
+    range: ExportRange,
+    cost: bool,
+    models: bool,
+    /// Agents left off the card (so agents added later default to shown).
+    hidden: Vec<Provider>,
+}
+
+impl Default for ExportOpts {
+    fn default() -> Self {
+        ExportOpts { range: ExportRange::View, cost: true, models: true, hidden: Vec::new() }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 enum Hit {
     Agent(Option<Provider>),
@@ -102,6 +157,12 @@ enum Hit {
     Chart(ChartMode),
     DeleteSelected,
     ClearSelection,
+    ExportRange(ExportRange),
+    ExportCost,
+    ExportModels,
+    ExportAgent(Provider),
+    ExportSave,
+    ExportCancel,
     /// Swallows clicks (menu body, selection bar background, read-only rows).
     Block,
 }
@@ -160,6 +221,8 @@ struct Settings {
     /// The dark theme the sun/moon toggle returns to.
     #[serde(default)]
     last_dark: theme::Base,
+    #[serde(default)]
+    export: ExportOpts,
 }
 
 #[derive(Default)]
@@ -210,7 +273,20 @@ struct App {
     selected: HashSet<usize>,
 
     scroll: i32,
+    /// Where the scroll is easing to.
+    scroll_to: i32,
+    scroll_tick: Option<std::time::Instant>,
     max_scroll: i32,
+    /// Areas whose look depends on the mouse, from the last paint: moving the
+    /// mouse repaints only when it enters or leaves one of them.
+    hot_rects: std::cell::RefCell<Vec<R>>,
+    tip_rects: Vec<R>,
+    export: ExportOpts,
+    export_open: bool,
+    /// The whole frame is assembled here and shown in one copy, so a scroll
+    /// never shows half of one frame and half of the next. A device bitmap:
+    /// it lives with the display driver, not in this process's memory.
+    back: Option<(HDC, HBITMAP, i32, i32)>,
     hits: Vec<(R, Hit)>,
     hover: Option<Hit>,
     mouse: (i32, i32),
@@ -304,7 +380,14 @@ impl App {
     }
 
     fn hot(&self, r: &R, clip: &R) -> bool {
-        self.menu.is_none() && r.contains(self.mouse.0, self.mouse.1) && clip.contains(self.mouse.0, self.mouse.1)
+        let v = r.intersect(clip);
+        if !v.is_empty() {
+            let mut h = self.hot_rects.borrow_mut();
+            if h.len() < 4096 {
+                h.push(v);
+            }
+        }
+        self.menu.is_none() && !self.export_open && v.contains(self.mouse.0, self.mouse.1)
     }
 
     fn save_settings(&self) {
@@ -321,6 +404,7 @@ impl App {
                 accent: self.accent,
                 chart: self.chart_mode,
                 last_dark: self.last_dark,
+                export: self.export.clone(),
             },
         );
     }
@@ -410,6 +494,42 @@ impl App {
         self.dirty = false;
     }
 
+    /// Eases the view to `target` instead of jumping there.
+    fn scroll_toward(&mut self, target: i32) {
+        self.scroll_to = target.clamp(0, self.max_scroll);
+        if self.scroll_tick.is_none() && self.scroll_to != self.scroll {
+            self.scroll_tick = Some(std::time::Instant::now());
+            unsafe {
+                SetTimer(self.hwnd, TIMER_SCROLL, 7, None);
+            }
+        }
+    }
+
+    fn scroll_step(&mut self) {
+        let now = std::time::Instant::now();
+        let dt = self.scroll_tick.map_or(16.0, |t| now.duration_since(t).as_secs_f32() * 1000.0).min(50.0);
+        self.scroll_tick = Some(now);
+        let d = (self.scroll_to - self.scroll) as f32;
+        let k = 1.0 - (-dt / SCROLL_TAU_MS).exp();
+        let mut step = (d * k).round() as i32;
+        if step == 0 {
+            step = d.signum() as i32;
+        }
+        self.scroll += step;
+        if (self.scroll_to - self.scroll).abs() <= 1 {
+            self.scroll = self.scroll_to;
+        }
+        if self.scroll == self.scroll_to {
+            self.scroll_tick = None;
+            unsafe {
+                KillTimer(self.hwnd, TIMER_SCROLL);
+            }
+        }
+        let (x, y) = self.mouse;
+        self.hover = self.hit_at(x, y);
+        self.invalidate();
+    }
+
     fn changed(&mut self) {
         self.dirty = true;
         self.invalidate();
@@ -480,7 +600,7 @@ impl App {
         if self.dirty {
             self.recompute();
         }
-        let hide = self.menu.as_ref().is_some_and(|m| m.anchor.x < self.side_w());
+        let hide = self.export_open || self.menu.as_ref().is_some_and(|m| m.anchor.x < self.side_w());
         if hide != self.search_hidden {
             self.search_hidden = hide;
             let custom = self.range == RangeKind::Custom;
@@ -497,6 +617,8 @@ impl App {
         let strip = self.p(96).max(48);
         let mut c = self.canvas.take().unwrap_or_else(Canvas::new);
         c.ensure(w, strip);
+        self.hot_rects.borrow_mut().clear();
+        let target = self.back_buffer(hdc, w, h);
         let mut first: Option<Frame> = None;
         let mut y = 0;
         while y < h {
@@ -504,21 +626,55 @@ impl App {
             c.begin(y, sh);
             let mut f = Frame::default();
             self.draw(&mut c, &mut f);
-            c.blit(hdc);
+            c.blit(target.unwrap_or(hdc));
             if first.is_none() {
                 first = Some(f);
             }
             y += sh;
         }
         self.canvas = Some(c);
+        if let Some(mem) = target {
+            unsafe {
+                BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            }
+        }
         if let Some(f) = first {
             self.hits = f.hits;
+            self.tip_rects = f.tips.iter().map(|(r, _)| *r).collect();
             let content = f.bottom + self.scroll + self.p(28);
             self.max_scroll = (content - h).max(0);
+            self.scroll_to = self.scroll_to.min(self.max_scroll);
             if self.scroll > self.max_scroll {
                 self.scroll = self.max_scroll;
                 self.invalidate();
             }
+        }
+    }
+
+    fn back_buffer(&mut self, hdc: HDC, w: i32, h: i32) -> Option<HDC> {
+        unsafe {
+            if let Some((dc, bmp, bw, bh)) = self.back {
+                if bw == w && bh == h {
+                    return Some(dc);
+                }
+                DeleteDC(dc);
+                DeleteObject(bmp);
+                self.back = None;
+            }
+            let dc = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            if dc.is_null() || bmp.is_null() {
+                if !dc.is_null() {
+                    DeleteDC(dc);
+                }
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                return None;
+            }
+            SelectObject(dc, bmp);
+            self.back = Some((dc, bmp, w, h));
+            Some(dc)
         }
     }
 
@@ -1421,8 +1577,12 @@ impl App {
             }
         }
 
+        if self.export_open {
+            self.export_dialog(c, f);
+        }
+
         // Tooltip for whatever the mouse rests on.
-        if self.menu.is_none() {
+        if self.menu.is_none() && !self.export_open {
             if let Some((_, tip)) = f.tips.iter().rev().find(|(r, _)| r.contains(self.mouse.0, self.mouse.1)) {
                 let lines: Vec<&str> = tip.lines().collect();
                 let lw = lines.iter().map(|l| c.measure(l, fo.small)).max().unwrap_or(0);
@@ -1468,8 +1628,17 @@ impl App {
             }
             self.tracking = true;
         }
-        self.hover = self.hit_at(x, y);
-        if before != self.mouse {
+        let hover = self.hit_at(x, y);
+        let changed = hover != self.hover;
+        self.hover = hover;
+        if before == self.mouse {
+            return;
+        }
+        let (bx, by) = before;
+        let flips = |r: &R| r.contains(x, y) != r.contains(bx, by);
+        // Tooltips follow the mouse, so any move inside one repaints.
+        let tip = self.tip_rects.iter().any(|r| r.contains(x, y) || r.contains(bx, by));
+        if changed || tip || self.hot_rects.borrow().iter().any(flips) {
             self.invalidate();
         }
     }
@@ -1594,11 +1763,13 @@ impl App {
                 self.provider = if self.provider == p { None } else { p };
                 self.client_filter = None;
                 self.scroll = 0;
+                self.scroll_to = 0;
                 self.changed();
             }
             Hit::Client(c) => {
                 self.client_filter = c;
                 self.scroll = 0;
+                self.scroll_to = 0;
                 self.changed();
             }
             Hit::Range(r) => {
@@ -1610,6 +1781,7 @@ impl App {
             Hit::Tab(t) => {
                 self.tab = t;
                 self.scroll = 0;
+                self.scroll_to = 0;
                 self.save_settings();
                 self.invalidate();
             }
@@ -1643,7 +1815,41 @@ impl App {
                 self.invalidate();
             }
             Hit::Refresh => self.start_scan(),
-            Hit::Export => return Deferred::Export,
+            Hit::Export => {
+                self.export_open = true;
+                self.invalidate();
+            }
+            Hit::ExportRange(r) => {
+                self.export.range = r;
+                self.invalidate();
+            }
+            Hit::ExportCost => {
+                self.export.cost = !self.export.cost;
+                self.invalidate();
+            }
+            Hit::ExportModels => {
+                self.export.models = !self.export.models;
+                self.invalidate();
+            }
+            Hit::ExportAgent(p) => {
+                if let Some(i) = self.export.hidden.iter().position(|x| *x == p) {
+                    self.export.hidden.remove(i);
+                } else {
+                    self.export.hidden.push(p);
+                }
+                self.invalidate();
+            }
+            Hit::ExportCancel => {
+                self.export_open = false;
+                self.save_settings();
+                self.invalidate();
+            }
+            Hit::ExportSave => {
+                self.export_open = false;
+                self.save_settings();
+                self.invalidate();
+                return Deferred::Export;
+            }
             Hit::ThemeToggle => {
                 self.theme = if self.theme.is_dark() { theme::Base::Light } else { self.last_dark };
                 self.apply_theme();
@@ -1736,18 +1942,173 @@ impl App {
     }
 
     fn card_data(&self) -> export::Card {
-        let scope = match (&self.provider, &self.client_filter) {
-            (Some(p), _) => p.label().to_string(),
-            (None, Some(c)) => c.clone(),
+        let o = &self.export;
+        let today = time::today();
+        let view = o.range == ExportRange::View;
+        let (from, to) = match o.range {
+            ExportRange::View => (self.derived.from, self.derived.to),
+            ExportRange::All => derive::bounds(RangeKind::All, self.custom, today, &self.sessions),
+            r => (today - r.days() + 1, today),
+        };
+        let d = derive::derive(
+            &self.sessions,
+            &Filter {
+                from,
+                to,
+                provider: if view { self.provider } else { None },
+                client: if view { self.client_filter.as_deref() } else { None },
+                query: if view { &self.query } else { "" },
+                sort: self.sort,
+                desc: self.desc,
+            },
+        );
+        let shown: Vec<Provider> = Provider::ALL.iter().copied().filter(|p| !o.hidden.contains(p)).collect();
+        let scope = match (view, &self.provider, &self.client_filter) {
+            (true, Some(p), _) => p.label().to_string(),
+            (true, None, Some(c)) => c.clone(),
+            _ if shown.len() == 1 => shown[0].label().to_string(),
             _ => "All agents".to_string(),
         };
-        export::card_from(&self.derived, scope, self.provider)
+        export::card_from(&d, &self.sessions, scope, &shown, o.cost, o.models)
+    }
+
+    /// Agents that have any sessions at all, for the export picker.
+    fn known_agents(&self) -> Vec<Provider> {
+        Provider::ALL.iter().copied().filter(|p| self.sessions.iter().any(|s| s.provider == *p)).collect()
+    }
+
+    fn export_dialog(&self, c: &mut Canvas, f: &mut Frame) {
+        let fo = &self.fonts;
+        let (w, h) = self.client;
+        let full = R::new(0, 0, w, h);
+        c.fill(full, alpha(0xFF000000, if th().dark { 140 } else { 90 }));
+        f.hit(full, &full, Hit::Block);
+
+        let agents = self.known_agents();
+        let rows = agents.len().div_ceil(2) as i32;
+        let dw = self.p(560).min(w - self.p(32));
+        let dh = self.p(346) + rows * self.p(36);
+        let r = R::new((w - dw) / 2, ((h - dh) / 2).max(self.p(16)), dw, dh);
+        for i in (1..=5).rev() {
+            c.rrect(R::new(r.x - i * 2, r.y - i * 2 + 8, r.w + i * 4, r.h + i * 4), self.p(18) as f32, alpha(th().shadow, 26));
+        }
+        c.panel(r, self.p(14) as f32, th().raised, th().raised_line);
+        f.hit(r, &full, Hit::Block);
+
+        let pad = self.p(28);
+        let x = r.x + pad;
+        let iw = r.w - pad * 2;
+        let mut y = r.y + self.p(24);
+        c.text("Export image", R::new(x, y, iw, self.p(28)), fo.h1, th().text, LEFT);
+        y += self.p(32);
+        c.text("Choose what goes on the share card. It is saved as a PNG and copied to the clipboard.", R::new(x, y, iw, self.p(20)), fo.small, th().dim, LEFT);
+        y += self.p(38);
+
+        // Date range: wrapping chips.
+        c.text("DATE RANGE", R::new(x, y, iw, self.p(16)), fo.cap, th().faint, LEFT);
+        y += self.p(24);
+        let mut cx = x;
+        for rg in ExportRange::ALL {
+            let label = rg.label();
+            let cw = c.measure(label, fo.small_md) + self.p(26);
+            if cx + cw > x + iw {
+                cx = x;
+                y += self.p(40);
+            }
+            let cr = R::new(cx, y, cw, self.p(32));
+            let on = self.export.range == rg;
+            let hot = cr.contains(self.mouse.0, self.mouse.1);
+            let (bg, line) = if on {
+                (alpha(th().accent, 46), th().accent)
+            } else if hot {
+                (th().hover, th().line)
+            } else {
+                (th().field, th().line)
+            };
+            c.panel(cr, self.p(16) as f32, bg, line);
+            c.text(label, cr, fo.small_md, if on { th().text } else { th().dim }, CENTER);
+            f.hit(cr, &full, Hit::ExportRange(rg));
+            self.hot_rects.borrow_mut().push(cr);
+            cx += cw + self.p(8);
+        }
+        y += self.p(52);
+
+        // Agents: two columns of checkboxes.
+        c.text("AGENTS", R::new(x, y, iw, self.p(16)), fo.cap, th().faint, LEFT);
+        y += self.p(22);
+        let colw = iw / 2;
+        for (i, p) in agents.iter().enumerate() {
+            let rr = R::new(x + (i as i32 % 2) * colw, y + (i as i32 / 2) * self.p(36), colw - self.p(8), self.p(34));
+            let on = !self.export.hidden.contains(p);
+            self.check_row(c, f, rr, p.label(), Some(p.color()), on, Hit::ExportAgent(*p));
+        }
+        y += rows * self.p(36) + self.p(16);
+
+        c.text("SHOW", R::new(x, y, iw, self.p(16)), fo.cap, th().faint, LEFT);
+        y += self.p(22);
+        self.check_row(c, f, R::new(x, y, colw - self.p(8), self.p(34)), "Cost at API prices", None, self.export.cost, Hit::ExportCost);
+        self.check_row(c, f, R::new(x + colw, y, colw - self.p(8), self.p(34)), "Top models", None, self.export.models, Hit::ExportModels);
+
+        // Buttons.
+        let bh = self.p(38);
+        let by = r.bottom() - pad - bh + self.p(6);
+        let none = agents.iter().all(|p| self.export.hidden.contains(p));
+        let save = R::new(r.right() - pad - self.p(150), by, self.p(150), bh);
+        let cancel = R::new(save.x - self.p(110), by, self.p(100), bh);
+        let sh = !none && save.contains(self.mouse.0, self.mouse.1);
+        c.panel(save, self.p(10) as f32, if none { th().field } else if sh { th().primary_hot } else { th().primary }, th().primary_line);
+        c.text(IC_SHARE, R::new(save.x + self.p(18), save.y, self.p(18), bh), fo.icon_sm, if none { th().faint } else { th().accent }, LEFT);
+        c.text("Save image", R::new(save.x + self.p(42), save.y, save.w - self.p(48), bh), fo.body_sb, if none { th().faint } else { th().text }, LEFT);
+        if cancel.contains(self.mouse.0, self.mouse.1) {
+            c.rrect(cancel, self.p(10) as f32, th().hover);
+        }
+        c.text("Cancel", cancel, fo.body_md, th().dim, CENTER);
+        if !none {
+            f.hit(save, &full, Hit::ExportSave);
+        }
+        f.hit(cancel, &full, Hit::ExportCancel);
+        self.hot_rects.borrow_mut().extend([save, cancel]);
+        let hint = if none { "Pick at least one agent" } else { "Enter to save · Esc to cancel" };
+        c.text(hint, R::new(x, by, cancel.x - x - self.p(8), bh), fo.tiny, th().faint, LEFT);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_row(&self, c: &mut Canvas, f: &mut Frame, r: R, label: &str, dot: Option<u32>, on: bool, hit: Hit) {
+        let fo = &self.fonts;
+        let full = R::new(0, 0, self.client.0, self.client.1);
+        if r.contains(self.mouse.0, self.mouse.1) {
+            c.rrect(r, self.p(8) as f32, th().hover);
+        }
+        self.hot_rects.borrow_mut().push(r);
+        let bx = R::new(r.x + self.p(8), r.y + (r.h - self.p(18)) / 2, self.p(18), self.p(18));
+        if on {
+            c.rrect(bx, self.p(5) as f32, th().accent);
+            c.text("\u{E73E}", bx, fo.icon_sm, 0xFFFFFFFF, CENTER);
+        } else {
+            c.panel(bx, self.p(5) as f32, th().field, th().faint);
+        }
+        let mut tx = bx.right() + self.p(12);
+        if let Some(col) = dot {
+            c.circle(tx + self.p(4), r.y + r.h / 2, self.p(4), col);
+            tx += self.p(16);
+        }
+        c.text(label, R::new(tx, r.y, r.right() - tx, r.h), fo.body, if on { th().text } else { th().dim }, LEFT);
+        f.hit(r, &full, hit);
     }
 
     fn key(&mut self, vk: u16) -> Deferred {
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
         match vk {
             VK_F5 => self.start_scan(),
+            VK_ESCAPE if self.export_open => {
+                self.export_open = false;
+                self.invalidate();
+            }
+            VK_RETURN if self.export_open => {
+                self.export_open = false;
+                self.invalidate();
+                return Deferred::Export;
+            }
             VK_ESCAPE => {
                 if self.menu.take().is_none() {
                     self.selected.clear();
@@ -1758,17 +2119,20 @@ impl App {
             _ if ctrl && vk == b'F' as u16 => unsafe {
                 SetFocus(self.search);
             },
-            _ if ctrl && vk == b'E' as u16 => return Deferred::Export,
+            _ if ctrl && vk == b'E' as u16 => {
+                self.menu = None;
+                self.export_open = true;
+                self.invalidate();
+            }
             VK_PRIOR | VK_NEXT | VK_HOME | VK_END => {
                 let page = self.client.1 - self.header_h() - self.p(60);
-                self.scroll = match vk {
-                    VK_PRIOR => self.scroll - page,
-                    VK_NEXT => self.scroll + page,
+                let t = match vk {
+                    VK_PRIOR => self.scroll_to - page,
+                    VK_NEXT => self.scroll_to + page,
                     VK_HOME => 0,
                     _ => self.max_scroll,
-                }
-                .clamp(0, self.max_scroll);
-                self.invalidate();
+                };
+                self.scroll_toward(t);
             }
             _ => {}
         }
@@ -1787,6 +2151,7 @@ impl App {
             ID_SEARCH => {
                 self.query = text;
                 self.scroll = 0;
+                self.scroll_to = 0;
                 self.changed();
             }
             ID_FROM | ID_TO => {
@@ -2015,12 +2380,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             let delta = hi(wp as isize);
             with_app(|a| {
-                a.menu = None;
-                let step = a.p(56) * delta / 120;
-                a.scroll = (a.scroll - step).clamp(0, a.max_scroll);
-                let (x, y) = a.mouse;
-                a.hover = a.hit_at(x, y);
-                a.invalidate();
+                if a.export_open {
+                    return;
+                }
+                if a.menu.take().is_some() {
+                    a.invalidate();
+                }
+                let step = a.p(96) * delta / 120;
+                a.scroll_toward(a.scroll_to - step);
             });
             0
         }
@@ -2050,6 +2417,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             FIELD_BRUSH.with(|b| b.get()) as LRESULT
         }
         WM_TIMER => {
+            if wp == TIMER_SCROLL {
+                with_app(|a| a.scroll_step());
+            }
             if wp == TIMER_TOAST {
                 KillTimer(hwnd, TIMER_TOAST);
                 with_app(|a| {
@@ -2206,6 +2576,13 @@ pub fn run() {
             chart_mode: settings.as_ref().map_or(ChartMode::Agents, |s| s.chart),
             admin,
             search_hidden: false,
+            scroll_to: 0,
+            scroll_tick: None,
+            hot_rects: std::cell::RefCell::new(Vec::new()),
+            tip_rects: Vec::new(),
+            export: settings.as_ref().map(|s| s.export.clone()).unwrap_or_default(),
+            export_open: false,
+            back: None,
             search,
             from_edit,
             to_edit,
