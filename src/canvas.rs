@@ -1,5 +1,6 @@
 //! A tiny software canvas. Shapes are rasterised straight into a 32-bit DIB
-//! with analytic anti-aliasing; text goes through GDI for ClearType.
+//! with analytic anti-aliasing; text goes through GDI with greyscale
+//! smoothing, which stays crisp on dark backgrounds where ClearType fringes.
 //!
 //! The canvas is a horizontal *strip*, not a full frame: a frame is drawn
 //! strip by strip and each strip is blitted to the window. Drawing code uses
@@ -77,6 +78,9 @@ pub struct Canvas {
     /// Strip height.
     pub sh: i32,
     clip: R,
+    /// Drawing scale for the shape and text calls: the export card draws in
+    /// 1200x630 coordinates and renders at 2x. The window always uses 1.
+    pub zoom: i32,
 }
 
 impl Canvas {
@@ -96,6 +100,15 @@ impl Canvas {
             oy: 0,
             sh: 0,
             clip: R::default(),
+            zoom: 1,
+        }
+    }
+
+    fn z(&self, r: R) -> R {
+        if self.zoom == 1 {
+            r
+        } else {
+            R::new(r.x * self.zoom, r.y * self.zoom, r.w * self.zoom, r.h * self.zoom)
         }
     }
 
@@ -164,7 +177,7 @@ impl Canvas {
     }
 
     pub fn fill(&mut self, r: R, c: u32) {
-        let r = r.intersect(&self.clip);
+        let r = self.z(r).intersect(&self.clip);
         if r.is_empty() || self.px.is_null() {
             return;
         }
@@ -179,6 +192,7 @@ impl Canvas {
 
     /// Anti-aliased rounded rectangle.
     pub fn rrect(&mut self, r: R, radius: f32, c: u32) {
+        let (r, radius) = (self.z(r), radius * self.zoom as f32);
         let vis = r.intersect(&self.clip);
         if vis.is_empty() || self.px.is_null() {
             return;
@@ -215,12 +229,17 @@ impl Canvas {
 
     /// A filled rounded box with a 1px border (border drawn first, fill inset).
     pub fn panel(&mut self, r: R, radius: f32, fill: u32, border: u32) {
+        let z = self.zoom;
+        self.zoom = 1;
+        let (r, radius) = (R::new(r.x * z, r.y * z, r.w * z, r.h * z), radius * z as f32);
         self.rrect(r, radius, border);
-        self.rrect(r.inset(1, 1), (radius - 1.0).max(0.0), fill);
+        self.rrect(r.inset(z, z), (radius - z as f32).max(0.0), fill);
+        self.zoom = z;
     }
 
     /// A soft radial glow: `max_alpha` at the centre fading to nothing at `radius`.
     pub fn glow(&mut self, cx: i32, cy: i32, radius: i32, c: u32, max_alpha: f32) {
+        let (cx, cy, radius) = (cx * self.zoom, cy * self.zoom, radius * self.zoom);
         let r = R::new(cx - radius, cy - radius, radius * 2, radius * 2).intersect(&self.clip);
         if r.is_empty() || self.px.is_null() {
             return;
@@ -245,6 +264,7 @@ impl Canvas {
     }
 
     pub fn text(&mut self, s: &str, r: R, font: HFONT, c: u32, fmt: u32) {
+        let r = self.z(r);
         if s.is_empty() || !self.visible(&r) {
             return;
         }
@@ -264,7 +284,7 @@ impl Canvas {
             SelectObject(self.dc, font);
             GetTextExtentPoint32W(self.dc, w.as_ptr(), w.len() as i32, &mut sz);
         }
-        sz.cx
+        sz.cx / self.zoom
     }
 
     /// Copies the strip to `dst` at its window position.
@@ -315,7 +335,7 @@ pub fn font(px: f32, weight: i32, face: &str) -> HFONT {
             DEFAULT_CHARSET as u32,
             OUT_DEFAULT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
+            ANTIALIASED_QUALITY as u32,
             DEFAULT_PITCH as u32,
             f.as_ptr(),
         )
@@ -340,18 +360,54 @@ pub struct Fonts {
 pub const UI_FACE: &str = "Segoe UI";
 pub const ICON_FACE: &str = "Segoe MDL2 Assets";
 
+/// Windows 11's UI font comes in optical sizes: a Small cut for captions, Text
+/// for body copy and Display for big numbers. Falls back to Segoe UI on
+/// Windows 10.
+pub struct Faces {
+    pub small: &'static str,
+    pub text: &'static str,
+    pub display: &'static str,
+}
+
+pub fn faces() -> &'static Faces {
+    static F: std::sync::OnceLock<Faces> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        if installed("Segoe UI Variable Text") {
+            Faces { small: "Segoe UI Variable Small", text: "Segoe UI Variable Text", display: "Segoe UI Variable Display" }
+        } else {
+            Faces { small: UI_FACE, text: UI_FACE, display: UI_FACE }
+        }
+    })
+}
+
+/// True if GDI gives back the face asked for rather than a substitute.
+fn installed(face: &str) -> bool {
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let f = font(16.0, 400, face);
+        let old = SelectObject(dc, f);
+        let mut buf = [0u16; 64];
+        let n = GetTextFaceW(dc, buf.len() as i32, buf.as_mut_ptr());
+        SelectObject(dc, old);
+        DeleteObject(f);
+        DeleteDC(dc);
+        n > 0 && String::from_utf16_lossy(&buf[..(n as usize).saturating_sub(1)]).eq_ignore_ascii_case(face)
+    }
+}
+
 impl Fonts {
     pub fn new(s: f32) -> Fonts {
+        let f = faces();
         Fonts {
-            body: font(14.0 * s, 400, UI_FACE),
-            body_md: font(14.0 * s, 500, UI_FACE),
-            body_sb: font(14.0 * s, 600, UI_FACE),
-            small: font(12.5 * s, 400, UI_FACE),
-            small_md: font(12.5 * s, 600, UI_FACE),
-            tiny: font(11.5 * s, 400, UI_FACE),
-            cap: font(11.0 * s, 600, UI_FACE),
-            h1: font(21.0 * s, 600, UI_FACE),
-            num: font(27.0 * s, 600, UI_FACE),
+            body: font(14.0 * s, 400, f.text),
+            body_md: font(14.0 * s, 500, f.text),
+            body_sb: font(14.0 * s, 600, f.text),
+            small: font(12.5 * s, 400, f.text),
+            small_md: font(12.5 * s, 600, f.text),
+            tiny: font(11.5 * s, 400, f.small),
+            cap: font(11.0 * s, 600, f.small),
+            h1: font(22.0 * s, 600, f.display),
+            num: font(28.0 * s, 600, f.display),
             icon: font(15.0 * s, 400, ICON_FACE),
             icon_sm: font(11.0 * s, 400, ICON_FACE),
         }

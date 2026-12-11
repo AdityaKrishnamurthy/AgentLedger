@@ -443,7 +443,7 @@ impl App {
         let m = R::new(self.p(20), self.p(22), self.p(30), self.p(30));
         c.rrect(m, self.p(8) as f32, 0xFF1F2430);
         let bw = self.p(5);
-        for (i, (hh, col)) in [(9.0, Provider::GeminiCli.color()), (15.0, Provider::Codex.color()), (20.0, Provider::ClaudeCode.color())]
+        for (i, (hh, col)) in [(9.0, Provider::AntigravityCli.color()), (15.0, Provider::Codex.color()), (20.0, Provider::ClaudeCode.color())]
             .iter()
             .enumerate()
         {
@@ -486,7 +486,7 @@ impl App {
                 c.circle(r.x + self.p(14), cy, self.p(3), if selected { SEL } else { SIDE });
             }
             c.text(&label, R::new(r.x + self.p(28), r.y + self.p(7), r.w - self.p(110), self.p(20)), fo.body_md, TEXT, LEFT);
-            let tracks = p != Some(Provider::Antigravity);
+            let tracks = true;
             let right = if tracks { fmt::tokens(agg.usage.total()) } else { String::new() };
             c.text(&right, R::new(r.right() - self.p(92), r.y + self.p(7), self.p(80), self.p(20)), fo.small_md, DIM, RIGHT);
             let line2 = if tracks {
@@ -666,7 +666,7 @@ impl App {
         };
         c.text(&title, R::new(card.x + self.p(18), card.y + self.p(14), self.p(240), self.p(20)), fo.body_sb, TEXT, LEFT);
 
-        let mut per = [0u64; 5];
+        let mut per = [0u64; crate::model::PROVIDERS];
         for b in &d.bars {
             for (i, t) in b.tokens.iter().enumerate() {
                 per[i] += t;
@@ -1023,7 +1023,9 @@ impl App {
         let (cols, _) = self.column_rects(&r);
         let tx = r.x + self.p(18);
         let nw = cols[0].x - tx - self.p(24);
-        c.text(&m.model, R::new(tx, r.y + self.p(8), nw, self.p(20)), fo.body, TEXT, LEFT);
+        let mr = R::new(tx, r.y + self.p(8), nw, self.p(20));
+        c.text(&fmt::model(&m.model), mr, fo.body, TEXT, LEFT);
+        f.tip(mr, clip, m.model.clone());
         c.circle(tx + self.p(3), r.y + self.p(36), self.p(3), m.provider.color());
         let share = if d.total.total() > 0 { m.usage.total() as f64 / d.total.total() as f64 } else { 0.0 };
         let label = format!("{} · {} · {:.1}% of tokens", m.provider.label(), fmt::tokens(m.usage.total()), share * 100.0);

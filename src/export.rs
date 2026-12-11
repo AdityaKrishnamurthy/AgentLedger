@@ -2,7 +2,7 @@
 //! also placed on the clipboard. Drawn strip by strip like the window and
 //! streamed straight into the PNG encoder, so exporting stays light too.
 
-use crate::canvas::{alpha, font, Canvas, R, CENTER, LEFT, RIGHT, UI_FACE};
+use crate::canvas::{alpha, font, Canvas, R, CENTER, LEFT, RIGHT};
 use crate::fmt;
 use crate::model::Provider;
 use crate::ui::{ACCENT, BG, DIM, FAINT, GOOD, LINE, TEXT};
@@ -21,7 +21,7 @@ pub struct Card {
     pub active_days: u32,
     pub agents: Vec<(Provider, u64, f64)>,
     pub models: Vec<(String, u64)>,
-    pub bars: Vec<[u64; 5]>,
+    pub bars: Vec<[u64; crate::model::PROVIDERS]>,
 }
 
 pub fn card_from(d: &crate::derive::Derived, scope: String, only: Option<Provider>) -> Card {
@@ -38,13 +38,16 @@ pub fn card_from(d: &crate::derive::Derived, scope: String, only: Option<Provide
             .filter(|p| d.providers[p.index()].usage.total() > 0 && only.is_none_or(|x| x == **p))
             .map(|p| (*p, d.providers[p.index()].usage.total(), d.providers[p.index()].cost))
             .collect(),
-        models: d.models.iter().take(3).map(|m| (m.model.clone(), m.usage.total())).collect(),
+        models: d.models.iter().take(3).map(|m| (fmt::model(&m.model), m.usage.total())).collect(),
         bars: d.bars.iter().map(|b| b.tokens).collect(),
     }
 }
 
 pub const W: i32 = 1200;
 pub const H: i32 = 630;
+/// The card is laid out in 1200x630 units and rendered at twice that, so it
+/// stays sharp on high-DPI screens and when social sites downscale it.
+pub const ZOOM: i32 = 2;
 
 struct Fonts {
     hero: HFONT,
@@ -59,17 +62,18 @@ struct Fonts {
 }
 
 impl Fonts {
-    fn new() -> Fonts {
+    fn new(z: f32) -> Fonts {
+        let f = crate::canvas::faces();
         Fonts {
-            hero: font(104.0, 600, UI_FACE),
-            unit: font(32.0, 400, UI_FACE),
-            lead: font(28.0, 400, UI_FACE),
-            lead_sb: font(28.0, 600, UI_FACE),
-            stat: font(30.0, 600, UI_FACE),
-            name: font(20.0, 600, UI_FACE),
-            body: font(18.0, 400, UI_FACE),
-            small: font(15.0, 400, UI_FACE),
-            cap: font(13.0, 600, UI_FACE),
+            hero: font(104.0 * z, 600, f.display),
+            unit: font(32.0 * z, 400, f.display),
+            lead: font(28.0 * z, 400, f.display),
+            lead_sb: font(28.0 * z, 600, f.display),
+            stat: font(30.0 * z, 600, f.display),
+            name: font(20.0 * z, 600, f.text),
+            body: font(18.0 * z, 400, f.text),
+            small: font(15.0 * z, 400, f.text),
+            cap: font(13.0 * z, 600, f.small),
         }
     }
 }
@@ -94,7 +98,7 @@ fn draw(c: &mut Canvas, f: &Fonts, card: &Card) {
     // Brand row.
     let m = R::new(56, 44, 38, 38);
     c.rrect(m, 10.0, 0xFF1F2430);
-    for (i, (hh, col)) in [(11, Provider::GeminiCli.color()), (19, Provider::Codex.color()), (26, Provider::ClaudeCode.color())]
+    for (i, (hh, col)) in [(11, Provider::AntigravityCli.color()), (19, Provider::Codex.color()), (26, Provider::ClaudeCode.color())]
         .iter()
         .enumerate()
     {
@@ -200,40 +204,42 @@ pub fn save(path: &Path, card: &Card, clipboard: Option<HWND>) -> Result<(), Str
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
 
-    let fonts = Fonts::new();
+    let fonts = Fonts::new(ZOOM as f32);
     let mut c = Canvas::new();
+    c.zoom = ZOOM;
+    let (pw, ph) = (W * ZOOM, H * ZOOM);
     let strip = 64;
-    c.ensure(W, strip);
+    c.ensure(pw, strip);
 
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W as u32, H as u32);
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), pw as u32, ph as u32);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
 
     // A bottom-up 24-bit DIB for the clipboard, filled as rows are drawn.
-    let stride = (W * 3 + 3) & !3;
+    let stride = (pw * 3 + 3) & !3;
     let hdr = std::mem::size_of::<BITMAPINFOHEADER>();
-    let dib_len = hdr + (stride * H) as usize;
+    let dib_len = hdr + (stride * ph) as usize;
     let hmem = if clipboard.is_some() { unsafe { GlobalAlloc(GMEM_MOVEABLE, dib_len) } } else { std::ptr::null_mut() };
     let dib = if hmem.is_null() { std::ptr::null_mut() } else { unsafe { GlobalLock(hmem) as *mut u8 } };
     if !dib.is_null() {
         let mut bih: BITMAPINFOHEADER = unsafe { std::mem::zeroed() };
         bih.biSize = hdr as u32;
-        bih.biWidth = W;
-        bih.biHeight = H;
+        bih.biWidth = pw;
+        bih.biHeight = ph;
         bih.biPlanes = 1;
         bih.biBitCount = 24;
         bih.biCompression = BI_RGB;
-        bih.biSizeImage = (stride * H) as u32;
+        bih.biSizeImage = (stride * ph) as u32;
         unsafe { std::ptr::copy_nonoverlapping(&bih as *const _ as *const u8, dib, hdr) };
     }
 
-    let mut rgb = vec![0u8; (W * 3) as usize];
+    let mut rgb = vec![0u8; (pw * 3) as usize];
     let mut y0 = 0;
-    while y0 < H {
-        let sh = strip.min(H - y0);
+    while y0 < ph {
+        let sh = strip.min(ph - y0);
         c.begin(y0, sh);
         draw(&mut c, &fonts, card);
         for row in 0..sh {
@@ -245,7 +251,7 @@ pub fn save(path: &Path, card: &Card, clipboard: Option<HWND>) -> Result<(), Str
             }
             stream.write_all(&rgb).map_err(|e| e.to_string())?;
             if !dib.is_null() {
-                let dst_row = (H - 1 - (y0 + row)) as usize;
+                let dst_row = (ph - 1 - (y0 + row)) as usize;
                 unsafe {
                     let dst = dib.add(hdr + dst_row * stride as usize);
                     for (i, p) in px.iter().enumerate() {
