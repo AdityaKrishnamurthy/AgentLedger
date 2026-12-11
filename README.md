@@ -24,11 +24,16 @@ The files aren't code-signed yet, so SmartScreen may warn the first time. Choose
 
 | Agent | Where | Tokens | Cost | Can delete |
 |---|---|---|---|---|
-| Claude Code (CLI, desktop, IDE, T3 Code) | `~/.claude/projects/**.jsonl` | yes | list price | yes |
-| Codex (CLI, IDE, T3 Code) | `~/.codex/sessions`, `archived_sessions` | yes | list price | yes |
-| Gemini CLI | `~/.gemini/tmp/*/chats` | yes | list price | yes |
-| OpenCode | `~/.local/share/opencode/opencode.db` | yes | reported by OpenCode | no, read-only |
-| Antigravity (IDE and CLI) | `~/.gemini/antigravity*/conversation_summaries.db` | no (not stored) | – | no, read-only |
+| Claude Code (CLI, desktop, IDE, T3 Code) | `~/.claude/projects/**.jsonl` | yes | list price | yes, Recycle Bin |
+| Codex (CLI, IDE, T3 Code) | `~/.codex/sessions`, `archived_sessions`, including `.jsonl.zst` | yes | list price | yes, Recycle Bin |
+| Antigravity (app) | `~/.gemini/antigravity/conversations/*.db` | yes | list price | yes, Recycle Bin |
+| Antigravity CLI | `~/.gemini/antigravity-cli/conversations/*.db`, and T3 Code's own Antigravity home in `~/.t3/userdata/providers/antigravity` | yes | list price | yes, Recycle Bin |
+| Gemini CLI | `~/.gemini/tmp/*/chats` | yes | list price | yes, Recycle Bin |
+| OpenCode | `~/.local/share/opencode/opencode.db` | yes | reported by OpenCode | yes, through `opencode session delete` |
+
+Agents with no sessions in the selected range are hidden from the sidebar.
+
+Token counting matches Claude Code's own accounting: each message is counted once per message and request id, keeping the largest value seen for each token kind, and advisor calls are added on their own model. Antigravity stores usage as protobuf in each conversation's database (`steps` and `gen_metadata`); the same call appears in both, so it is counted once by its ids.
 
 Wrappers such as T3 Code show up under **Clients**, so you can filter by the app that started a session as well as by the agent behind it.
 
@@ -39,13 +44,15 @@ The scanner never opens credential files (`auth.json`, `.credentials.json`, OAut
 ## Features
 
 - Time ranges: 1, 2, 3 and 6 months, 1 year, all time, or custom dates
-- Totals per agent and per client, with input, output and cache splits
+- Totals per agent and per client
+- A token breakdown: input, cache read (cached input), cache write, output and reasoning (part of output); hover any token count for the same split
+- Readable model names (`claude-opus-5-5` shows as Claude Opus 5.5; the raw id is in the tooltip)
 - API value next to every token count, using:
   1. your overrides in `%LOCALAPPDATA%\AgentLedger\prices.json`
   2. Anthropic's published Claude prices, including 5-minute and 1-hour cache writes
   3. the LiteLLM price list, if T3 Code has cached it
   4. built-in fallbacks for common OpenAI and Gemini models
-- A stacked chart of tokens per day; long ranges group days into larger bars
+- A chart with three views: tokens per day by agent, by token type, or a running total ("Progress"); long ranges group days into larger bars
 - Folders, Sessions and Models tables, each sortable, plus search
 - Session titles: your own rename, the agent's summary, or your first prompt
 - Folder menu:
@@ -56,7 +63,12 @@ The scanner never opens credential files (`auth.json`, `.credentials.json`, OAut
   - open in Explorer
   - copy path
 - Deleting moves files to the **Recycle Bin**. Sessions written in the last 10 minutes are marked **Live** and kept.
-- **Export image** saves a 1200×630 usage card as PNG and copies it to the clipboard
+  - Antigravity: the conversation files go to the Recycle Bin and the row is removed from Antigravity's list. Close Antigravity first.
+  - OpenCode: deleted by OpenCode itself (`opencode session delete`), which can't be undone.
+- Themes: Midnight and Graphite (dark), Light and Sand, with six accent colours or any custom colour. The sun/moon button switches between light and dark.
+- **Restart as administrator** (gear menu) relaunches through the UAC prompt, for session files another account or an elevated agent wrote
+- Text uses Segoe UI Variable on Windows 11 (Segoe UI on Windows 10) with greyscale smoothing
+- **Export image** saves the usage card as a 2400×1260 PNG (2× of 1200×630) and copies it to the clipboard
 - Command line:
   - `agent-ledger --json --range 6m` prints a JSON summary
   - `agent-ledger --card usage.png` saves the card without opening the window
@@ -68,7 +80,7 @@ The scanner never opens credential files (`auth.json`, `.credentials.json`, OAut
 | F5 | Rescan |
 | Ctrl+F | Search |
 | Ctrl+E | Export image |
-| Delete | Move selected sessions to the Recycle Bin |
+| Delete | Delete the selected sessions (asks first) |
 | Esc | Clear selection, close menu |
 | PgUp / PgDn / Home / End | Scroll |
 
