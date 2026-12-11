@@ -18,6 +18,12 @@ use windows_numerics::Vector2;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Font(u32);
 
+impl Font {
+    pub fn id(self) -> u32 {
+        self.0
+    }
+}
+
 // DrawText-style flags, as the canvas already passes them.
 const DT_CENTER: u32 = 0x1;
 const DT_RIGHT: u32 = 0x2;

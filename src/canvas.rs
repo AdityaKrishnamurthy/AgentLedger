@@ -63,6 +63,38 @@ fn mix(d: u32, c: u32, a: u32) -> u32 {
     0xFF00_0000 | rb | g
 }
 
+/// A fast non-cryptographic hash (FNV-style over 64-bit words).
+struct Hash(u64);
+
+impl Hash {
+    fn new() -> Hash {
+        Hash(0xcbf2_9ce4_8422_2325)
+    }
+    #[inline]
+    fn u32(&mut self, x: u32) {
+        self.0 = (self.0 ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(5);
+    }
+    fn str(&mut self, s: &str) {
+        for b in s.bytes() {
+            self.u32(b as u32);
+        }
+        self.u32(0xFFFF_FFFF);
+    }
+}
+
+struct TextCache {
+    map: std::collections::HashMap<u64, Vec<u32>>,
+    pixels: usize,
+}
+
+/// About 6 MB of rendered labels; cleared wholesale when full.
+const TEXT_CACHE_PIXELS: usize = 1_500_000;
+
+thread_local! {
+    static TEXT_CACHE: std::cell::RefCell<TextCache> =
+        std::cell::RefCell::new(TextCache { map: std::collections::HashMap::new(), pixels: 0 });
+}
+
 pub struct Canvas {
     pub dc: HDC,
     bmp: HBITMAP,
@@ -182,6 +214,13 @@ impl Canvas {
         }
         unsafe { GdiFlush() };
         let a = ((c >> 24) * 256 + 127) / 255;
+        if a >= 256 {
+            let solid = c | 0xFF00_0000;
+            for y in r.y..r.bottom() {
+                self.row_slice_mut(y, r.x, r.w).fill(solid);
+            }
+            return;
+        }
         for y in r.y..r.bottom() {
             for x in r.x..r.right() {
                 self.put(x, y, c, a);
@@ -206,7 +245,24 @@ impl Canvas {
             let py = y as f32 + 0.5;
             let dy = if py < t { t - py } else if py > b { py - b } else { 0.0 };
             if dy == 0.0 {
-                for x in vis.x..vis.right() {
+                // Opaque middle of the row: one slice fill.
+                let (mut x0, mut x1) = (vis.x, vis.right());
+                if full >= 256 {
+                    let il = ((l - 0.5).ceil() as i32).max(vis.x);
+                    let ir = ((rt + 0.5).floor() as i32).min(vis.right());
+                    if ir > il {
+                        self.row_slice_mut(y, il, ir - il).fill(c | 0xFF00_0000);
+                        for x in vis.x..il {
+                            let px = x as f32 + 0.5;
+                            let dx = if px < l { l - px } else { 0.0 };
+                            let cov = if dx == 0.0 { 1.0 } else { (rad - dx + 0.5).clamp(0.0, 1.0) };
+                            self.put(x, y, c, if cov >= 1.0 { full } else { (cov * ca * 256.0) as u32 });
+                        }
+                        x0 = ir;
+                        x1 = vis.right();
+                    }
+                }
+                for x in x0..x1 {
                     let px = x as f32 + 0.5;
                     let dx = if px < l { l - px } else if px > rt { px - rt } else { 0.0 };
                     let cov = if dx == 0.0 { 1.0 } else { (rad - dx + 0.5).clamp(0.0, 1.0) };
@@ -267,7 +323,39 @@ impl Canvas {
         if s.is_empty() || !self.visible(&r) || self.px.is_null() {
             return;
         }
+        let v = r.intersect(&self.clip);
+        if v.is_empty() {
+            return;
+        }
         unsafe { GdiFlush() };
+        // Rendered labels are cached by their text, style, box and the exact
+        // background under them, so an unchanged label costs one copy.
+        let mut h = Hash::new();
+        h.str(s);
+        for x in [font.id(), c, fmt, r.w as u32, r.h as u32, (v.x - r.x) as u32, (v.y - r.y) as u32, v.w as u32, v.h as u32, self.zoom as u32] {
+            h.u32(x);
+        }
+        for y in v.y..v.bottom() {
+            for px in self.row_slice(y, v.x, v.w) {
+                h.u32(*px);
+            }
+        }
+        let key = h.0;
+        let hit = TEXT_CACHE.with(|tc| {
+            let tc = tc.borrow();
+            if let Some(pix) = tc.map.get(&key) {
+                for (i, y) in (v.y..v.bottom()).enumerate() {
+                    let src = &pix[i * v.w as usize..(i + 1) * v.w as usize];
+                    self.row_slice_mut(y, v.x, v.w).copy_from_slice(src);
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if hit {
+            return;
+        }
         let cl = self.clip;
         crate::text::draw(
             self.dc as *mut _,
@@ -279,6 +367,28 @@ impl Canvas {
             fmt | DT_SINGLELINE,
             self.zoom == 1,
         );
+        unsafe { GdiFlush() };
+        let mut pix = Vec::with_capacity((v.w * v.h) as usize);
+        for y in v.y..v.bottom() {
+            pix.extend_from_slice(self.row_slice(y, v.x, v.w));
+        }
+        TEXT_CACHE.with(|tc| {
+            let mut tc = tc.borrow_mut();
+            tc.pixels += pix.len();
+            if tc.pixels > TEXT_CACHE_PIXELS {
+                tc.map.clear();
+                tc.pixels = pix.len();
+            }
+            tc.map.insert(key, pix);
+        });
+    }
+
+    fn row_slice(&self, y: i32, x: i32, w: i32) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.px.add(((y - self.oy) * self.stride + x) as usize), w as usize) }
+    }
+
+    fn row_slice_mut(&mut self, y: i32, x: i32, w: i32) -> &mut [u32] {
+        unsafe { std::slice::from_raw_parts_mut(self.px.add(((y - self.oy) * self.stride + x) as usize), w as usize) }
     }
 
     pub fn measure(&self, s: &str, font: Font) -> i32 {
