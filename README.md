@@ -6,6 +6,20 @@ A tiny Windows app that shows where your AI coding agents spent their tokens: se
 - **Quiet.** No service, no tray icon, no startup entry. It reads your logs only when you open it or press F5.
 - **Local.** It reads files on your disk and nothing else. No account and no network calls.
 
+## Install
+
+Download `AgentLedger-Setup-<version>.exe` and run it. It installs for your user only (no admin rights):
+
+- the app goes to `%LOCALAPPDATA%\Programs\AgentLedger`
+- you get a Start Menu shortcut, and a desktop shortcut if you tick the box
+- you can remove it from **Settings > Apps**, or run `agent-ledger.exe --uninstall`
+
+Running setup again updates in place. `AgentLedger-Setup-<version>.exe /S` installs silently.
+
+Prefer no installer? `agent-ledger-<version>-portable.exe` runs from anywhere.
+
+The files aren't code-signed yet, so SmartScreen may warn the first time. Choose **More info > Run anyway**, or check the file against `SHA256SUMS.txt`.
+
 ## What it reads
 
 | Agent | Where | Tokens | Cost | Can delete |
@@ -83,6 +97,14 @@ target\release\agent-ledger.exe
 ```
 
 The release profile uses LTO, a single codegen unit, `panic = "abort"` and stripped symbols.
+
+To build the installer and portable exe into `dist\` with checksums:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+```
+
+The installer (`installer/`) embeds the release build of the app, so the app has to be built first; the script does this. The icon resource is drawn by `src/icon.rs` and written by the build script, so no resource compiler is needed.
 
 ## How it stays small
 

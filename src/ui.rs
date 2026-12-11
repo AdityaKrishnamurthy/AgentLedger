@@ -1656,41 +1656,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// The window icon, drawn in code so the binary needs no resource compiler.
 fn make_icon(size: i32) -> HICON {
-    let mut px = vec![0u32; (size * size) as usize];
-    let s = size as f32;
-    let rad = s * 0.24;
-    let cov_rr = |x: f32, y: f32, l: f32, t: f32, r: f32, b: f32, rad: f32| -> f32 {
-        let dx = (l + rad - x).max(x - (r - rad)).max(0.0);
-        let dy = (t + rad - y).max(y - (b - rad)).max(0.0);
-        (rad - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0)
-    };
-    let bars = [
-        (0.22, 0.52, Provider::GeminiCli.color()),
-        (0.42, 0.34, Provider::Codex.color()),
-        (0.62, 0.18, Provider::ClaudeCode.color()),
-    ];
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let a = cov_rr(fx, fy, 0.0, 0.0, s, s, rad);
-            if a <= 0.0 {
-                continue;
-            }
-            let mut col = 0x1F2430u32;
-            for (bx, top, c) in bars {
-                let l = s * bx;
-                let cv = cov_rr(fx, fy, l, s * top, l + s * 0.16, s * 0.82, s * 0.05);
-                if cv > 0.0 {
-                    let m = (cv * 256.0) as u32;
-                    let base = 0x1F2430u32;
-                    let rb = (((c & 0xFF00FF) * m + (base & 0xFF00FF) * (256 - m)) >> 8) & 0xFF00FF;
-                    let g = (((c & 0xFF00) * m + (base & 0xFF00) * (256 - m)) >> 8) & 0xFF00;
-                    col = rb | g;
-                }
-            }
-            px[(y * size + x) as usize] = (col & 0xFFFFFF) | (((a * 255.0) as u32) << 24);
-        }
-    }
+    let px = crate::icon::pixels(size as u32);
     unsafe {
         let color = CreateBitmap(size, size, 1, 32, px.as_ptr() as *const _);
         let mask = CreateBitmap(size, size, 1, 1, std::ptr::null());
