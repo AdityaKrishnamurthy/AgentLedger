@@ -67,7 +67,7 @@ The scanner never opens credential files (`auth.json`, `.credentials.json`, OAut
   - OpenCode: deleted by OpenCode itself (`opencode session delete`), which can't be undone.
 - Themes: Midnight and Graphite (dark), Light and Sand, with six accent colours or any custom colour. The sun/moon button switches between light and dark.
 - **Restart as administrator** (gear menu) relaunches through the UAC prompt, for session files another account or an elevated agent wrote
-- Text uses Segoe UI Variable on Windows 11 (Segoe UI on Windows 10) with greyscale smoothing
+- Text is drawn with DirectWrite (ClearType, gamma-correct) in Segoe UI Variable on Windows 11, Segoe UI on Windows 10
 - **Export image** saves the usage card as a 2400×1260 PNG (2× of 1200×630) and copies it to the clipboard
 - Command line:
   - `agent-ledger --json --range 6m` prints a JSON summary
