@@ -55,10 +55,16 @@ pub struct ScanResult {
     pub notes: Vec<String>,
 }
 
+#[cfg(target_os = "windows")]
 pub fn home() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(target_os = "linux")]
+pub fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn stamp_of(files: &[PathBuf]) -> Stamp {
@@ -106,9 +112,16 @@ pub fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
 /// fly). One buffer is reused for the whole file, so even multi-megabyte
 /// lines cost a single allocation.
 pub fn for_each_line(path: &Path, f: impl FnMut(&str)) {
-    let Ok(file) = fs::File::open(path) else { return };
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zst")) {
-        let Ok(dec) = ruzstd::decoding::StreamingDecoder::new(file) else { return };
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zst"))
+    {
+        let Ok(dec) = ruzstd::decoding::StreamingDecoder::new(file) else {
+            return;
+        };
         lines_of(BufReader::with_capacity(64 * 1024, dec), f);
     } else {
         lines_of(BufReader::with_capacity(64 * 1024, file), f);
@@ -270,9 +283,7 @@ pub fn scan_all() -> ScanResult {
     drop(models);
     for s in &mut sessions {
         for b in &mut s.buckets {
-            b.cost = b
-                .reported_cost
-                .or_else(|| pricing.cost(&b.model, &b.usage));
+            b.cost = b.reported_cost.or_else(|| pricing.cost(&b.model, &b.usage));
         }
     }
 

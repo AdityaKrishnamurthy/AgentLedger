@@ -21,7 +21,6 @@ mod text;
 #[cfg(target_os = "windows")]
 mod theme;
 mod time;
-#[cfg(target_os = "windows")]
 mod trash;
 #[cfg(target_os = "windows")]
 mod ui;
