@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Agent Ledger
+Comment=Track local AI coding agent usage
+Exec=agent-ledger
+Icon=io.github.AdityaKrishnamurthy.AgentLedger
+Terminal=false
+Categories=Development;
