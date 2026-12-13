@@ -8,6 +8,7 @@ publish = false
 
 [workspace]
 members = ["installer"]
+default-members = ["."]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -15,10 +16,14 @@ serde_json = { version = "1", features = ["raw_value"] }
 png = "0.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
 ruzstd = "0.9.1"
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Foundation"] }
 windows-numerics = "0.3"
 
-[dependencies.windows-sys]
+[target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
 features = [
   "Win32_Foundation",

@@ -7,7 +7,8 @@ use crate::scan::scan_all;
 use crate::time::{fmt_ymd, parse_ymd, today};
 use serde_json::json;
 
-const HELP: &str = "Agent Ledger: sessions, tokens and API-price estimates for local AI coding agents.
+const HELP: &str =
+    "Agent Ledger: sessions, tokens and API-price estimates for local AI coding agents.
 
 Usage:
   agent-ledger                      open the window
@@ -21,6 +22,7 @@ Options:
   --no-cost --no-models             leave cost or top models off the card
 ";
 
+#[cfg(target_os = "windows")]
 fn attach_console() {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     unsafe {
@@ -29,16 +31,26 @@ fn attach_console() {
 }
 
 pub fn run(args: &[String]) {
+    #[cfg(target_os = "windows")]
     attach_console();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{HELP}");
         return;
     }
-    let value = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1));
-    let mut kind = value("--range").and_then(|r| RangeKind::parse(r)).unwrap_or(RangeKind::M3);
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+    };
+    let mut kind = value("--range")
+        .and_then(|r| RangeKind::parse(r))
+        .unwrap_or(RangeKind::M3);
     let t = today();
     let mut custom = (t - 29, t);
-    if let (Some(a), Some(b)) = (value("--from").and_then(|s| parse_ymd(s)), value("--to").and_then(|s| parse_ymd(s))) {
+    if let (Some(a), Some(b)) = (
+        value("--from").and_then(|s| parse_ymd(s)),
+        value("--to").and_then(|s| parse_ymd(s)),
+    ) {
         kind = RangeKind::Custom;
         custom = (a, b);
     }
@@ -47,12 +59,33 @@ pub fn run(args: &[String]) {
     let (from, to) = bounds(kind, custom, t, &scan.sessions);
     let d = derive(
         &scan.sessions,
-        &Filter { from, to, provider: None, client: None, query: "", sort: SortKey::Tokens, desc: true },
+        &Filter {
+            from,
+            to,
+            provider: None,
+            client: None,
+            query: "",
+            sort: SortKey::Tokens,
+            desc: true,
+        },
     );
+    #[cfg(target_os = "linux")]
+    if value("--card").is_some() {
+        eprintln!("Card export is unavailable on Linux");
+        return;
+    }
+    #[cfg(target_os = "windows")]
     if let Some(path) = value("--card") {
         let cost = !args.iter().any(|a| a == "--no-cost");
         let models = !args.iter().any(|a| a == "--no-models");
-        let card = crate::export::card_from(&d, &scan.sessions, "All agents".to_string(), &crate::model::Provider::ALL, cost, models);
+        let card = crate::export::card_from(
+            &d,
+            &scan.sessions,
+            "All agents".to_string(),
+            &crate::model::Provider::ALL,
+            cost,
+            models,
+        );
         match crate::export::save(std::path::Path::new(path), &card, None) {
             Ok(()) => println!("Saved {path}"),
             Err(e) => eprintln!("Couldn't save {path}: {e}"),

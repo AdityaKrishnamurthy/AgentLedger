@@ -81,17 +81,40 @@ pub fn system_time(t: SystemTime) -> i64 {
 }
 
 /// Seconds east of UTC right now.
+#[cfg(target_os = "windows")]
 pub fn local_offset() -> i64 {
     static OFF: OnceLock<i64> = OnceLock::new();
     *OFF.get_or_init(|| {
         use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        // SAFETY: The Windows timezone structure permits all-zero initialization.
         let mut tz: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: tz is writable storage for a complete timezone structure.
         let id = unsafe { GetTimeZoneInformation(&mut tz) };
         let mut bias = tz.Bias as i64;
         if id == 2 {
             bias += tz.DaylightBias as i64;
         }
         -bias * 60
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn local_offset() -> i64 {
+    static OFF: OnceLock<i64> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let Ok(timestamp) = libc::time_t::try_from(i128::from(now())) else {
+            return 0;
+        };
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: Both pointers are valid for localtime_r, and a non-null
+        // result means it initialized the output.
+        unsafe {
+            if libc::localtime_r(&timestamp, local.as_mut_ptr()).is_null() {
+                0
+            } else {
+                i64::from(local.assume_init().tm_gmtoff)
+            }
+        }
     })
 }
 
@@ -175,6 +198,9 @@ mod tests {
             parse_iso("2026-01-01T00:00:00Z")
         );
         assert_eq!(parse_iso("0001-01-01 00:00:00+00:00"), None);
-        assert_eq!(parse_ymd("2026-12-11").map(fmt_ymd).as_deref(), Some("2026-12-11"));
+        assert_eq!(
+            parse_ymd("2026-12-11").map(fmt_ymd).as_deref(),
+            Some("2026-12-11")
+        );
     }
 }
