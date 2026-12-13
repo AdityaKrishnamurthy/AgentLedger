@@ -13,18 +13,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn jobs(home: &Path, out: &mut Vec<Job>) {
-    let Ok(projects) = fs::read_dir(home.join(".claude").join("projects")) else {
+    let config = home.join(".claude");
+    #[cfg(target_os = "linux")]
+    let config = super::agent_home("CLAUDE_CONFIG_DIR", config);
+    let Ok(projects) = fs::read_dir(config.join("projects")) else {
         return;
     };
     for proj in projects.flatten() {
-        let Ok(rd) = fs::read_dir(proj.path()) else { continue };
+        let Ok(rd) = fs::read_dir(proj.path()) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "jsonl") && p.is_file() {
                 let mut files = vec![p.clone()];
                 walk(&p.with_extension(""), ".jsonl", &mut files);
                 let stamp = stamp_of(&files);
-                out.push(Job { key: p, files, stamp, kind: Kind::Claude });
+                out.push(Job {
+                    key: p,
+                    files,
+                    stamp,
+                    kind: Kind::Claude,
+                });
             }
         }
     }
@@ -168,7 +178,9 @@ impl State {
         if !wanted {
             return;
         }
-        let Ok(v) = serde_json::from_str::<Line>(l) else { return };
+        let Ok(v) = serde_json::from_str::<Line>(l) else {
+            return;
+        };
         let ts = v.timestamp.as_deref().and_then(parse_iso);
         if let Some(ts) = ts {
             if self.started == 0 || ts < self.started {
@@ -178,7 +190,11 @@ impl State {
         }
         if main {
             if self.cwd.is_none() {
-                self.cwd = v.cwd.as_deref().filter(|c| !c.is_empty()).map(str::to_string);
+                self.cwd = v
+                    .cwd
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_string);
             }
             if self.entrypoint.is_none() {
                 self.entrypoint = v.entrypoint.as_deref().map(str::to_string);
@@ -218,7 +234,10 @@ impl State {
                     cache_read: u.cache_read_input_tokens,
                     cache_write: w5,
                     cache_write_1h: w1h,
-                    reasoning: u.output_tokens_details.as_ref().map_or(0, |d| d.thinking_tokens),
+                    reasoning: u
+                        .output_tokens_details
+                        .as_ref()
+                        .map_or(0, |d| d.thinking_tokens),
                 };
                 // Same key as Claude Code's own accounting: message id plus request id.
                 let key = match (msg.id.as_deref(), v.request_id.as_deref()) {
@@ -230,10 +249,14 @@ impl State {
                 };
                 let day = local_day(ts.unwrap_or(self.updated));
                 for (i, it) in u.iterations.iter().enumerate() {
-                    if it.kind != "advisor_message" || it.model.is_empty() || it.model == "<synthetic>" {
+                    if it.kind != "advisor_message"
+                        || it.model.is_empty()
+                        || it.model == "<synthetic>"
+                    {
                         continue;
                     }
-                    let (a5, a1h) = split_writes(it.cache_creation_input_tokens, &it.cache_creation);
+                    let (a5, a1h) =
+                        split_writes(it.cache_creation_input_tokens, &it.cache_creation);
                     let au = Usage {
                         input: it.input_tokens,
                         output: it.output_tokens,
@@ -310,7 +333,13 @@ pub fn parse(job: &Job) -> Option<Session> {
     }
     let mut buckets: Vec<Bucket> = merged
         .into_iter()
-        .map(|((day, model), usage)| Bucket { day, model, usage, reported_cost: None, cost: None })
+        .map(|((day, model), usage)| Bucket {
+            day,
+            model,
+            usage,
+            reported_cost: None,
+            cost: None,
+        })
         .collect();
     buckets.sort_by_key(|b| b.day);
 
@@ -368,9 +397,20 @@ pub fn parse(job: &Job) -> Option<Session> {
 /// `C--ADITYA-K-DOCS-Dev` → `C:\ADITYA-K-DOCS-Dev`. Lossy (spaces and dashes
 /// look the same), so only used when no log line carries the real `cwd`.
 fn decode_project_dir(name: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if name.starts_with('-') {
+        let guessed = name.replace('-', "/");
+        if Path::new(&guessed).is_dir() {
+            return norm_folder(&guessed);
+        }
+    }
     let b = name.as_bytes();
     if b.len() > 3 && b[1] == b'-' && b[2] == b'-' {
-        norm_folder(&format!("{}:\\{}", &name[..1], name[3..].replace('-', "\\")))
+        norm_folder(&format!(
+            "{}:\\{}",
+            &name[..1],
+            name[3..].replace('-', "\\")
+        ))
     } else {
         norm_folder(name)
     }
@@ -388,7 +428,16 @@ mod tests {
         st.line(a, true);
         let u = &st.usage["m1:"].2;
         assert_eq!(st.usage.len(), 1);
-        assert_eq!((u.input, u.output, u.cache_read, u.cache_write, u.cache_write_1h), (2, 10, 50, 40, 60));
+        assert_eq!(
+            (
+                u.input,
+                u.output,
+                u.cache_read,
+                u.cache_write,
+                u.cache_write_1h
+            ),
+            (2, 10, 50, 40, 60)
+        );
     }
 
     #[test]
@@ -411,7 +460,10 @@ mod tests {
         st.line(r#"{"type":"user","cwd":"c:/work/app","message":{"role":"user","content":[{"type":"text","text":"Fix the   login bug"}]}}"#, true);
         assert_eq!(st.first_prompt.as_deref(), Some("Fix the login bug"));
         assert_eq!(st.cwd.as_deref(), Some("c:/work/app"));
-        st.line(r#"{"type":"custom-title","customTitle":"Login fix","sessionId":"x"}"#, true);
+        st.line(
+            r#"{"type":"custom-title","customTitle":"Login fix","sessionId":"x"}"#,
+            true,
+        );
         assert_eq!(st.custom_title.as_deref(), Some("Login fix"));
     }
 

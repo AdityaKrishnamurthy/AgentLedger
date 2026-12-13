@@ -10,18 +10,31 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn codex_dir(home: &Path) -> PathBuf {
+    let dir = home.join(".codex");
+    #[cfg(target_os = "linux")]
+    let dir = super::agent_home("CODEX_HOME", dir);
+    dir
+}
 
 pub fn jobs(home: &Path, out: &mut Vec<Job>) {
+    let codex = codex_dir(home);
     let mut files = Vec::new();
     for dir in ["sessions", "archived_sessions"] {
-        walk(&home.join(".codex").join(dir), ".jsonl", &mut files);
+        walk(&codex.join(dir), ".jsonl", &mut files);
         // Newer Codex builds compress finished rollouts.
-        walk(&home.join(".codex").join(dir), ".jsonl.zst", &mut files);
+        walk(&codex.join(dir), ".jsonl.zst", &mut files);
     }
     for f in files {
         let stamp = stamp_of(std::slice::from_ref(&f));
-        out.push(Job { key: f.clone(), files: vec![f], stamp, kind: Kind::Codex });
+        out.push(Job {
+            key: f.clone(),
+            files: vec![f],
+            stamp,
+            kind: Kind::Codex,
+        });
     }
 }
 
@@ -81,7 +94,9 @@ impl Totals {
     fn minus(&self, o: &Totals) -> Option<Totals> {
         Some(Totals {
             input_tokens: self.input_tokens.checked_sub(o.input_tokens)?,
-            cached_input_tokens: self.cached_input_tokens.checked_sub(o.cached_input_tokens)?,
+            cached_input_tokens: self
+                .cached_input_tokens
+                .checked_sub(o.cached_input_tokens)?,
             cache_write_input_tokens: self
                 .cache_write_input_tokens
                 .checked_sub(o.cache_write_input_tokens)?,
@@ -128,7 +143,9 @@ impl State {
         if !wanted {
             return;
         }
-        let Ok(v) = serde_json::from_str::<Line>(l) else { return };
+        let Ok(v) = serde_json::from_str::<Line>(l) else {
+            return;
+        };
         let ts = v.timestamp.as_deref().and_then(parse_iso);
         if let Some(ts) = ts {
             if self.started == 0 || ts < self.started {
@@ -161,7 +178,9 @@ impl State {
                 }
             }
             Some("event_msg") => {
-                let Ok(ev) = serde_json::from_str::<Event>(p.get()) else { return };
+                let Ok(ev) = serde_json::from_str::<Event>(p.get()) else {
+                    return;
+                };
                 match ev.t.as_deref() {
                     Some("user_message") => {
                         self.messages += 1;
@@ -230,15 +249,29 @@ pub fn parse(job: &Job) -> Option<Session> {
     let mut buckets: Vec<Bucket> = st
         .buckets
         .into_iter()
-        .map(|((day, model), usage)| Bucket { day, model, usage, reported_cost: None, cost: None })
+        .map(|((day, model), usage)| Bucket {
+            day,
+            model,
+            usage,
+            reported_cost: None,
+            cost: None,
+        })
         .collect();
     buckets.sort_by_key(|b| b.day);
-    let id = st.id.unwrap_or_else(|| job.key.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    let id = st.id.unwrap_or_else(|| {
+        job.key
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    });
     Some(Session {
         provider: Provider::Codex,
         client: client_name(st.originator.as_deref().unwrap_or("")),
         id,
-        title: st.first_prompt.unwrap_or_else(|| "Untitled session".to_string()),
+        title: st
+            .first_prompt
+            .unwrap_or_else(|| "Untitled session".to_string()),
         folder: norm_folder(st.cwd.as_deref().unwrap_or("")),
         started: st.started,
         updated: st.updated.max(st.started),
@@ -260,14 +293,17 @@ pub fn apply_titles(home: &Path, sessions: &mut [Session]) {
         thread_name: Option<String>,
     }
     let mut names: HashMap<String, String> = HashMap::new();
-    for_each_line(&home.join(".codex").join("session_index.jsonl"), |l| {
+    for_each_line(&codex_dir(home).join("session_index.jsonl"), |l| {
         if let Ok(e) = serde_json::from_str::<Entry>(l) {
             if let Some(n) = e.thread_name.filter(|n| !n.trim().is_empty()) {
                 names.insert(e.id, n);
             }
         }
     });
-    for s in sessions.iter_mut().filter(|s| s.provider == Provider::Codex) {
+    for s in sessions
+        .iter_mut()
+        .filter(|s| s.provider == Provider::Codex)
+    {
         if let Some(n) = names.get(&s.id) {
             s.title = clean_title(n, 140);
         }
@@ -290,7 +326,10 @@ mod tests {
             a.add(u);
             a
         });
-        assert_eq!((total.input, total.cache_read, total.output), (600, 900, 80));
+        assert_eq!(
+            (total.input, total.cache_read, total.output),
+            (600, 900, 80)
+        );
         assert_eq!(client_name(st.originator.as_deref().unwrap()), "T3 Code");
         assert_eq!(st.buckets.keys().next().unwrap().1, "gpt-6.2-sol");
     }

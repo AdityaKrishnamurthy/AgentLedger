@@ -8,6 +8,7 @@ use crate::model::Provider;
 use crate::theme::th;
 use std::io::Write;
 use std::path::Path;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 
 pub struct Card {
@@ -48,7 +49,7 @@ pub fn card_from(d: &crate::derive::Derived, sessions: &[crate::model::Session],
     }
     let mut agents: Vec<(Provider, u64, f64)> =
         Provider::ALL.iter().filter(|p| keep(**p) && per[p.index()].0 > 0).map(|p| (*p, per[p.index()].0, per[p.index()].1)).collect();
-    agents.sort_by(|a, b| b.1.cmp(&a.1));
+    agents.sort_by_key(|a| std::cmp::Reverse(a.1));
     let mut models: Vec<(String, u64)> = Vec::new();
     if show_models {
         for m in d.models.iter().filter(|m| keep(m.provider)) {
@@ -58,7 +59,7 @@ pub fn card_from(d: &crate::derive::Derived, sessions: &[crate::model::Session],
                 None => models.push((name, m.usage.total())),
             }
         }
-        models.sort_by(|a, b| b.1.cmp(&a.1));
+        models.sort_by_key(|a| std::cmp::Reverse(a.1));
         models.truncate(3);
     }
     Card {
@@ -240,10 +241,18 @@ fn draw(c: &mut Canvas, f: &Fonts, card: &Card) {
     c.text(&names.join(" · "), R::new(560, 570, W - 616, 24), f.small, th().faint, RIGHT);
 }
 
+#[cfg(target_os = "windows")]
+type Clipboard = HWND;
+#[cfg(target_os = "linux")]
+type Clipboard<'a> = &'a gtk::gdk::Display;
+
 /// Writes the PNG; with a window handle, also copies the image to the clipboard.
-pub fn save(path: &Path, card: &Card, clipboard: Option<HWND>) -> Result<(), String> {
+pub fn save(path: &Path, card: &Card, clipboard: Option<Clipboard>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
     use windows_sys::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
+    #[cfg(target_os = "windows")]
     use windows_sys::Win32::System::DataExchange::*;
+    #[cfg(target_os = "windows")]
     use windows_sys::Win32::System::Memory::*;
 
     let fonts = Fonts::new(ZOOM as f32);
@@ -261,11 +270,25 @@ pub fn save(path: &Path, card: &Card, clipboard: Option<HWND>) -> Result<(), Str
     let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
 
     // A bottom-up 24-bit DIB for the clipboard, filled as rows are drawn.
+    #[cfg(target_os = "windows")]
     let stride = (pw * 3 + 3) & !3;
+    #[cfg(target_os = "windows")]
     let hdr = std::mem::size_of::<BITMAPINFOHEADER>();
+    #[cfg(target_os = "windows")]
     let dib_len = hdr + (stride * ph) as usize;
-    let hmem = if clipboard.is_some() { unsafe { GlobalAlloc(GMEM_MOVEABLE, dib_len) } } else { std::ptr::null_mut() };
-    let dib = if hmem.is_null() { std::ptr::null_mut() } else { unsafe { GlobalLock(hmem) as *mut u8 } };
+    #[cfg(target_os = "windows")]
+    let hmem = if clipboard.is_some() {
+        unsafe { GlobalAlloc(GMEM_MOVEABLE, dib_len) }
+    } else {
+        std::ptr::null_mut()
+    };
+    #[cfg(target_os = "windows")]
+    let dib = if hmem.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { GlobalLock(hmem) as *mut u8 }
+    };
+    #[cfg(target_os = "windows")]
     if !dib.is_null() {
         let mut bih: BITMAPINFOHEADER = unsafe { std::mem::zeroed() };
         bih.biSize = hdr as u32;
@@ -292,6 +315,7 @@ pub fn save(path: &Path, card: &Card, clipboard: Option<HWND>) -> Result<(), Str
                 rgb[i * 3 + 2] = *p as u8;
             }
             stream.write_all(&rgb).map_err(|e| e.to_string())?;
+            #[cfg(target_os = "windows")]
             if !dib.is_null() {
                 let dst_row = (ph - 1 - (y0 + row)) as usize;
                 unsafe {
@@ -308,6 +332,7 @@ pub fn save(path: &Path, card: &Card, clipboard: Option<HWND>) -> Result<(), Str
     }
     stream.finish().map_err(|e| e.to_string())?;
 
+    #[cfg(target_os = "windows")]
     if !dib.is_null() {
         unsafe {
             GlobalUnlock(hmem);
@@ -320,6 +345,14 @@ pub fn save(path: &Path, card: &Card, clipboard: Option<HWND>) -> Result<(), Str
             } else {
                 GlobalFree(hmem);
             }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        writer.finish().map_err(|error| error.to_string())?;
+        if let Some(display) = clipboard {
+            let image = gtk::gdk_pixbuf::Pixbuf::from_file(path).map_err(|error| error.to_string())?;
+            gtk::Clipboard::for_display(display, &gtk::gdk::SELECTION_CLIPBOARD).set_image(&image);
         }
     }
     Ok(())

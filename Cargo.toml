@@ -1,6 +1,6 @@
 [package]
 name = "agent-ledger"
-version = "1.0.0"
+version = "1.2.0"
 edition = "2021"
 description = "A tiny Windows app that tallies sessions, tokens and API-price estimates for local AI coding agents"
 license = "MIT"
@@ -8,6 +8,7 @@ publish = false
 
 [workspace]
 members = ["installer"]
+default-members = ["."]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -15,10 +16,18 @@ serde_json = { version = "1", features = ["raw_value"] }
 png = "0.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
 ruzstd = "0.9.1"
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = "0.18"
+gtk = "0.18"
+pangocairo = "0.18"
+libc = "0.2"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Foundation"] }
 windows-numerics = "0.3"
 
-[dependencies.windows-sys]
+[target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
 features = [
   "Win32_Foundation",

@@ -272,7 +272,7 @@ pub fn measure(text: &str, font: Font) -> i32 {
 /// Draws `text` into `dc` inside `r`, clipped to `clip` (both in DC pixels).
 /// `color` is 0xAARRGGBB. ClearType needs an opaque destination, which the
 /// canvas always is; `cleartype: false` gives greyscale (for exported images).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "The Windows drawing entry point takes separate bounds, clip, and text attributes.")]
 pub fn draw(dc: *mut core::ffi::c_void, r: (i32, i32, i32, i32), clip: (i32, i32, i32, i32), text: &str, font: Font, color: u32, flags: u32, cleartype: bool) {
     let (l, t) = (r.0.max(clip.0), r.1.max(clip.1));
     let (rr, b) = ((r.0 + r.2).min(clip.0 + clip.2), (r.1 + r.3).min(clip.1 + clip.3));

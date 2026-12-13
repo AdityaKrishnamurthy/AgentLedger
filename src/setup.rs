@@ -5,7 +5,7 @@
 //! - `%LOCALAPPDATA%\Programs\AgentLedger\agent-ledger.exe`
 //! - a Start Menu shortcut, and optionally one on the desktop
 //! - an entry under HKCU so Settings > Apps can remove it
-#![allow(dead_code)] // each binary uses its own half
+#![allow(dead_code, reason = "The app and the installer each use a different subset of this module.")]
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;

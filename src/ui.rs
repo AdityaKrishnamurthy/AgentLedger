@@ -1,9 +1,9 @@
-//! The window: one custom-drawn Win32 surface plus three native edit boxes.
+//! The shared view: one custom-drawn surface plus three native edit boxes.
 //!
 //! Drawing is immediate-mode. Every paint walks the layout, draws, and records
 //! click targets (`Hit`s); mouse handling looks clicks up in that list. Modal
 //! dialogs (confirmations, the save dialog) run *outside* any borrow of the
-//! app state, because Windows keeps dispatching paints while they are open.
+//! app state because the event loop keeps dispatching paints while they are open.
 
 use crate::canvas::{alpha, Canvas, Fonts, R, CENTER, LEFT, PATH, RIGHT};
 use crate::derive::{self, Derived, Filter, RangeKind, SortKey};
@@ -12,44 +12,125 @@ use crate::scan::{self, ScanResult};
 use crate::theme::{self, th};
 use crate::{export, fmt, store, time, trash};
 use serde::{Deserialize, Serialize};
-use std::cell::{Cell, RefCell};
+#[cfg(target_os = "windows")]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+
+#[cfg(target_os = "linux")]
+#[path = "ui_linux.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::run;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Foundation::*;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Graphics::Gdi::*;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::HiDpi::*;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+#[cfg(target_os = "windows")]
 const WM_SCAN_DONE: u32 = WM_APP + 1;
+#[cfg(target_os = "windows")]
 const TIMER_TOAST: usize = 1;
+#[cfg(target_os = "windows")]
 const TIMER_SCROLL: usize = 2;
 /// Time constant of the scroll easing: about 95% of the way in 3x this.
 const SCROLL_TAU_MS: f32 = 55.0;
 const ID_SEARCH: usize = 101;
 const ID_FROM: usize = 102;
 const ID_TO: usize = 103;
+#[cfg(target_os = "windows")]
 const EM_SETCUEBANNER: u32 = 0x1501;
+#[cfg(target_os = "windows")]
 const EN_CHANGE: u32 = 0x0300;
+#[cfg(target_os = "windows")]
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 // Segoe MDL2 Assets glyphs.
+#[cfg(target_os = "windows")]
 const IC_RIGHT: &str = "\u{E76C}";
+#[cfg(target_os = "linux")]
+const IC_RIGHT: &str = "›";
+#[cfg(target_os = "windows")]
 const IC_DOWN: &str = "\u{E70D}";
+#[cfg(target_os = "linux")]
+const IC_DOWN: &str = "⌄";
+#[cfg(target_os = "windows")]
 const IC_UP: &str = "\u{E70E}";
+#[cfg(target_os = "linux")]
+const IC_UP: &str = "⌃";
+#[cfg(target_os = "windows")]
 const IC_MORE: &str = "\u{E712}";
+#[cfg(target_os = "linux")]
+const IC_MORE: &str = "⋯";
+#[cfg(target_os = "windows")]
 const IC_TRASH: &str = "\u{E74D}";
+#[cfg(target_os = "linux")]
+const IC_TRASH: &str = "🗑︎";
+#[cfg(target_os = "windows")]
 const IC_LOCK: &str = "\u{E72E}";
+#[cfg(target_os = "linux")]
+const IC_LOCK: &str = "🔒︎";
+#[cfg(target_os = "windows")]
 const IC_BOX: &str = "\u{E739}";
+#[cfg(target_os = "linux")]
+const IC_BOX: &str = "☐";
+#[cfg(target_os = "windows")]
 const IC_CHECKED: &str = "\u{E73A}";
+#[cfg(target_os = "linux")]
+const IC_CHECKED: &str = "☑";
+#[cfg(target_os = "windows")]
 const IC_SEARCH: &str = "\u{E721}";
+#[cfg(target_os = "linux")]
+const IC_SEARCH: &str = "⌕";
+#[cfg(target_os = "windows")]
 const IC_SHARE: &str = "\u{E72D}";
+#[cfg(target_os = "linux")]
+const IC_SHARE: &str = "↗";
+#[cfg(target_os = "windows")]
 const IC_REFRESH: &str = "\u{E72C}";
+#[cfg(target_os = "linux")]
+const IC_REFRESH: &str = "⟳";
+#[cfg(target_os = "windows")]
 const IC_SUN: &str = "\u{E706}";
+#[cfg(target_os = "linux")]
+const IC_SUN: &str = "☀︎";
+#[cfg(target_os = "windows")]
 const IC_MOON: &str = "\u{E708}";
+#[cfg(target_os = "linux")]
+const IC_MOON: &str = "☾";
+#[cfg(target_os = "windows")]
 const IC_GEAR: &str = "\u{E713}";
+#[cfg(target_os = "linux")]
+const IC_GEAR: &str = "⚙︎";
+
+#[cfg(target_os = "windows")]
+const TRASH_NAME: &str = "Recycle Bin";
+#[cfg(target_os = "linux")]
+const TRASH_NAME: &str = "Trash";
+#[cfg(target_os = "windows")]
+const SETTINGS_TIP: &str = "Themes, accent colour and administrator mode";
+#[cfg(target_os = "linux")]
+const SETTINGS_TIP: &str = "Themes and accent colour";
+
+#[cfg(target_os = "windows")]
+const IC_TICK: &str = "\u{E73E}";
+#[cfg(target_os = "linux")]
+const IC_TICK: &str = "✓";
+#[cfg(target_os = "windows")]
+const OPEN_FOLDER: &str = "Open folder in Explorer";
+#[cfg(target_os = "linux")]
+const OPEN_FOLDER: &str = "Open folder";
 
 /// Colours for the token kinds, used by the breakdown and the chart.
 const KIND_COLORS: [u32; 4] = [0xFF5E92F0, 0xFF3FBF94, 0xFFE0A63A, 0xFFE46FA8];
@@ -181,6 +262,7 @@ enum MenuAction {
     Theme(theme::Base),
     Accent(Option<u32>),
     CustomAccent,
+    #[cfg(target_os = "windows")]
     Elevate,
 }
 
@@ -201,6 +283,7 @@ enum Deferred {
     Confirm(Vec<usize>),
     Export,
     CustomAccent,
+    #[cfg(target_os = "windows")]
     Elevate,
 }
 
@@ -248,6 +331,9 @@ impl Frame {
 }
 
 struct App {
+    #[cfg(target_os = "linux")]
+    platform: linux::Platform,
+    #[cfg(target_os = "windows")]
     hwnd: HWND,
     scale: f32,
     fonts: Fonts,
@@ -286,10 +372,12 @@ struct App {
     /// The whole frame is assembled here and shown in one copy, so a scroll
     /// never shows half of one frame and half of the next. A device bitmap:
     /// it lives with the display driver, not in this process's memory.
+    #[cfg(target_os = "windows")]
     back: Option<(HDC, HBITMAP, i32, i32)>,
     hits: Vec<(R, Hit)>,
     hover: Option<Hit>,
     mouse: (i32, i32),
+    #[cfg(target_os = "windows")]
     tracking: bool,
     menu: Option<Menu>,
     toast: Option<String>,
@@ -301,18 +389,24 @@ struct App {
     last_dark: theme::Base,
     accent: Option<u32>,
     chart_mode: ChartMode,
+    #[cfg(target_os = "windows")]
     admin: bool,
     /// The search box is a native child window, so it is hidden while a
     /// sidebar menu would sit underneath it.
+    #[cfg(target_os = "windows")]
     search_hidden: bool,
 
+    #[cfg(target_os = "windows")]
     search: HWND,
+    #[cfg(target_os = "windows")]
     from_edit: HWND,
+    #[cfg(target_os = "windows")]
     to_edit: HWND,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    #[cfg(target_os = "windows")]
     static FIELD_BRUSH: Cell<HBRUSH> = const { Cell::new(std::ptr::null_mut()) };
 }
 
@@ -320,18 +414,22 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
+#[cfg(target_os = "windows")]
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cfg(target_os = "windows")]
 fn lo(l: isize) -> i32 {
     (l & 0xFFFF) as u16 as i16 as i32
 }
 
+#[cfg(target_os = "windows")]
 fn hi(l: isize) -> i32 {
     ((l >> 16) & 0xFFFF) as u16 as i16 as i32
 }
 
+#[cfg(target_os = "windows")]
 fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -347,7 +445,111 @@ fn private_bytes() -> u64 {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn private_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("VmRSS:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        })
+        .unwrap_or_default()
+        .saturating_mul(1024)
+}
+
 impl App {
+    #[cfg_attr(
+        target_os = "windows",
+        expect(
+            clippy::too_many_arguments,
+            reason = "Windows passes its existing window and edit handles separately"
+        )
+    )]
+    fn new(
+        settings: Option<&Settings>,
+        base: theme::Base,
+        accent: Option<u32>,
+        scale: f32,
+        #[cfg(target_os = "windows")] hwnd: HWND,
+        #[cfg(target_os = "windows")] admin: bool,
+        #[cfg(target_os = "windows")] search: HWND,
+        #[cfg(target_os = "windows")] from_edit: HWND,
+        #[cfg(target_os = "windows")] to_edit: HWND,
+        #[cfg(target_os = "linux")] platform: linux::Platform,
+    ) -> Self {
+        let today = time::today();
+        Self {
+            #[cfg(target_os = "linux")]
+            platform,
+            #[cfg(target_os = "windows")]
+            hwnd,
+            scale,
+            fonts: Fonts::new(scale),
+            canvas: None,
+            client: (0, 0),
+            sessions: Vec::new(),
+            found: Vec::new(),
+            price_sources: Vec::new(),
+            scanning: false,
+            scan_info: None,
+            notes: Vec::new(),
+            range: settings.map_or(RangeKind::M3, |s| s.range),
+            custom: settings.map_or((today - 29, today), |s| (s.custom_from, s.custom_to)),
+            provider: None,
+            client_filter: None,
+            query: String::new(),
+            tab: settings.map_or(Tab::Folders, |s| s.tab),
+            sort: settings.map_or(SortKey::Updated, |s| s.sort),
+            desc: settings.is_none_or(|s| s.desc),
+            expanded: HashSet::new(),
+            selected: HashSet::new(),
+            scroll: 0,
+            max_scroll: 0,
+            hits: Vec::new(),
+            hover: None,
+            mouse: (-1, -1),
+            #[cfg(target_os = "windows")]
+            tracking: false,
+            menu: None,
+            toast: None,
+            derived: Derived::default(),
+            dirty: true,
+            theme: base,
+            last_dark: settings.map_or(theme::Base::Midnight, |s| {
+                if s.last_dark.is_dark() {
+                    s.last_dark
+                } else {
+                    theme::Base::Midnight
+                }
+            }),
+            accent,
+            chart_mode: settings.map_or(ChartMode::Agents, |s| s.chart),
+            #[cfg(target_os = "windows")]
+            admin,
+            #[cfg(target_os = "windows")]
+            search_hidden: false,
+            scroll_to: 0,
+            scroll_tick: None,
+            hot_rects: std::cell::RefCell::new(Vec::new()),
+            tip_rects: Vec::new(),
+            export: settings.map(|s| s.export.clone()).unwrap_or_default(),
+            export_open: false,
+            #[cfg(target_os = "windows")]
+            back: None,
+            #[cfg(target_os = "windows")]
+            search,
+            #[cfg(target_os = "windows")]
+            from_edit,
+            #[cfg(target_os = "windows")]
+            to_edit,
+        }
+    }
+
     fn p<T: Into<f64>>(&self, v: T) -> i32 {
         (v.into() * self.scale as f64).round() as i32
     }
@@ -414,6 +616,7 @@ impl App {
         if self.theme.is_dark() {
             self.last_dark = self.theme;
         }
+        #[cfg(target_os = "windows")]
         unsafe {
             style_window(self.hwnd);
             let old = FIELD_BRUSH.with(|b| b.replace(CreateSolidBrush(crate::canvas::colorref(th().field))));
@@ -422,6 +625,8 @@ impl App {
             }
             RedrawWindow(self.hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
+        #[cfg(target_os = "linux")]
+        self.style_controls();
         self.save_settings();
     }
 
@@ -460,6 +665,7 @@ impl App {
             enabled: true,
             danger: false,
         });
+        #[cfg(target_os = "windows")]
         items.push(MenuItem {
             label: if self.admin { "     Running as administrator".to_string() } else { "     Restart as administrator".to_string() },
             action: MenuAction::Elevate,
@@ -471,6 +677,7 @@ impl App {
         self.invalidate();
     }
 
+    #[cfg(target_os = "windows")]
     fn invalidate(&self) {
         unsafe {
             InvalidateRect(self.hwnd, std::ptr::null(), 0);
@@ -499,9 +706,12 @@ impl App {
         self.scroll_to = target.clamp(0, self.max_scroll);
         if self.scroll_tick.is_none() && self.scroll_to != self.scroll {
             self.scroll_tick = Some(std::time::Instant::now());
+            #[cfg(target_os = "windows")]
             unsafe {
                 SetTimer(self.hwnd, TIMER_SCROLL, 7, None);
             }
+            #[cfg(target_os = "linux")]
+            self.start_scroll_timer();
         }
     }
 
@@ -521,6 +731,7 @@ impl App {
         }
         if self.scroll == self.scroll_to {
             self.scroll_tick = None;
+            #[cfg(target_os = "windows")]
             unsafe {
                 KillTimer(self.hwnd, TIMER_SCROLL);
             }
@@ -535,6 +746,7 @@ impl App {
         self.invalidate();
     }
 
+    #[cfg(target_os = "windows")]
     fn start_scan(&mut self) {
         if self.scanning {
             return;
@@ -567,6 +779,7 @@ impl App {
         self.changed();
     }
 
+    #[cfg(target_os = "windows")]
     fn layout_edits(&self) {
         let fh = self.p(20);
         let s = self.search_rect();
@@ -584,6 +797,7 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn set_fonts(&mut self) {
         self.fonts = Fonts::new(self.scale);
         for h in [self.search, self.from_edit, self.to_edit] {
@@ -596,6 +810,7 @@ impl App {
 
     // ----- painting ------------------------------------------------------
 
+    #[cfg(target_os = "windows")]
     fn paint(&mut self, hdc: HDC) {
         if self.dirty {
             self.recompute();
@@ -651,6 +866,7 @@ impl App {
         }
     }
 
+    #[cfg(target_os = "windows")]
     fn back_buffer(&mut self, hdc: HDC, w: i32, h: i32) -> Option<HDC> {
         unsafe {
             if let Some((dc, bmp, bw, bh)) = self.back {
@@ -733,8 +949,17 @@ impl App {
         let gear = R::new(sw - self.p(44), self.p(21), self.p(30), self.p(30));
         let sun = R::new(gear.x - self.p(32), gear.y, gear.w, gear.h);
         for (r, icon, hit, tip) in [
-            (sun, if th().dark { IC_SUN } else { IC_MOON }, Hit::ThemeToggle, if th().dark { "Switch to light mode" } else { "Switch to dark mode" }),
-            (gear, IC_GEAR, Hit::SettingsMenu, "Themes, accent colour and administrator mode"),
+            (
+                sun,
+                if th().dark { IC_SUN } else { IC_MOON },
+                Hit::ThemeToggle,
+                if th().dark {
+                    "Switch to light mode"
+                } else {
+                    "Switch to dark mode"
+                },
+            ),
+            (gear, IC_GEAR, Hit::SettingsMenu, SETTINGS_TIP),
         ] {
             let open = hit == Hit::SettingsMenu && self.menu.as_ref().is_some_and(|m| m.anchor == r);
             if self.hot(&r, &full) || open {
@@ -1444,11 +1669,21 @@ impl App {
             }
             c.text(IC_TRASH, btn, fo.icon, if bhot { th().danger } else if hot { th().dim } else { th().faint }, CENTER);
             f.hit(btn, clip, Hit::Delete(row.idx));
-            f.tip(btn, clip, match (&s.db, s.paths.is_empty()) {
-                (Some(crate::model::DbRef::OpenCode), _) => "Delete from OpenCode (asks first)".to_string(),
-                (Some(_), false) => format!("Move to Recycle Bin and remove from {}'s list ({})", s.provider.label(), fmt::bytes(s.bytes)),
-                _ => format!("Move to Recycle Bin ({})", fmt::bytes(s.bytes)),
-            });
+            f.tip(
+                btn,
+                clip,
+                match (&s.db, s.paths.is_empty()) {
+                    (Some(crate::model::DbRef::OpenCode), _) => {
+                        "Delete from OpenCode (asks first)".to_string()
+                    }
+                    (Some(_), false) => format!(
+                        "Move to {TRASH_NAME} and remove from {}'s list ({})",
+                        s.provider.label(),
+                        fmt::bytes(s.bytes)
+                    ),
+                    _ => format!("Move to {TRASH_NAME} ({})", fmt::bytes(s.bytes)),
+                },
+            );
         } else {
             c.text(IC_LOCK, btn, fo.icon_sm, th().faint, CENTER);
             f.tip(btn, clip, format!("Stored inside {}'s database; delete it there", s.client));
@@ -1481,7 +1716,15 @@ impl App {
         let u = m.usage;
         let cost = if m.priced { fmt::cost(m.cost) } else { "—".to_string() };
         if !m.priced {
-            f.tip(cols[5], clip, "No list price known. Add one in %LOCALAPPDATA%\\AgentLedger\\prices.json".to_string());
+            #[cfg(target_os = "windows")]
+            let tip = "No list price known. Add one in %LOCALAPPDATA%\\AgentLedger\\prices.json"
+                .to_string();
+            #[cfg(target_os = "linux")]
+            let tip = format!(
+                "No list price known. Add one in {}",
+                store::file_path("prices.json").display()
+            );
+            f.tip(cols[5], clip, tip);
         }
         let vals = [
             (fmt::tokens(u.input), th().dim),
@@ -1565,7 +1808,7 @@ impl App {
                 let checkable = it.label.starts_with("✓  ") || it.label.starts_with("     ");
                 let tx = if checkable { ir.x + self.p(34) } else { ir.x + self.p(12) };
                 if checked {
-                    c.text("\u{E73E}", R::new(ir.x + self.p(12), ir.y, self.p(16), ir.h), fo.icon_sm, th().accent, LEFT);
+                    c.text(IC_TICK, R::new(ir.x + self.p(12), ir.y, self.p(16), ir.h), fo.icon_sm, th().accent, LEFT);
                 }
                 c.text(label, R::new(tx, ir.y, ir.right() - tx - self.p(30), ir.h), fo.small_md, col, LEFT);
                 if let MenuAction::Accent(Some(sw)) = it.action {
@@ -1616,6 +1859,7 @@ impl App {
     fn mouse_move(&mut self, x: i32, y: i32) {
         let before = self.mouse;
         self.mouse = (x, y);
+        #[cfg(target_os = "windows")]
         if !self.tracking {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1690,7 +1934,7 @@ impl App {
             danger: true,
         });
         items.push(MenuItem {
-            label: "Open folder in Explorer".to_string(),
+            label: OPEN_FOLDER.to_string(),
             action: MenuAction::Open(folder.path.clone()),
             enabled: std::path::Path::new(&folder.path).is_dir(),
             danger: false,
@@ -1731,6 +1975,7 @@ impl App {
                         MenuAction::Select(ids) => {
                             self.selected.extend(ids);
                         }
+                        #[cfg(target_os = "windows")]
                         MenuAction::Open(path) => {
                             let w = wide(&path);
                             let op = wide("open");
@@ -1738,8 +1983,13 @@ impl App {
                                 windows_sys::Win32::UI::Shell::ShellExecuteW(self.hwnd, op.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
                             }
                         }
+                        #[cfg(target_os = "linux")]
+                        MenuAction::Open(path) => self.open_folder(&path),
                         MenuAction::Copy(text) => {
+                            #[cfg(target_os = "windows")]
                             copy_text(self.hwnd, &text);
+                            #[cfg(target_os = "linux")]
+                            self.copy_path(&text);
                             self.show_toast("Path copied");
                         }
                         MenuAction::Theme(b) => {
@@ -1751,6 +2001,7 @@ impl App {
                             self.apply_theme();
                         }
                         MenuAction::CustomAccent => return Deferred::CustomAccent,
+                        #[cfg(target_os = "windows")]
                         MenuAction::Elevate => return Deferred::Elevate,
                     }
                 }
@@ -1883,7 +2134,7 @@ impl App {
             format!("Delete {what} from OpenCode?\n\nOpenCode removes the session and its sub-sessions from its database. This can't be undone.")
         } else {
             format!(
-                "Move {what} ({}) to the Recycle Bin?\n\nThis removes the chat logs and their side files, so the agent can no longer resume them. You can restore the files from the Recycle Bin.",
+                "Move {what} ({}) to the {TRASH_NAME}?\n\nThis removes the chat logs and their side files, so the agent can no longer resume them. You can restore the files from the {TRASH_NAME}.",
                 fmt::bytes(bytes)
             )
         };
@@ -1929,15 +2180,22 @@ impl App {
                 self.show_toast(&format!("Deleted {} ({})", fmt::plural(ids.len(), "session", "sessions"), fmt::bytes(bytes)));
                 self.changed();
             }
-            Err(e) => self.show_toast(&e),
+            Err(e) => {
+                #[cfg(target_os = "linux")]
+                self.start_scan();
+                self.show_toast(&e);
+            }
         }
     }
 
     fn show_toast(&mut self, t: &str) {
         self.toast = Some(t.to_string());
+        #[cfg(target_os = "windows")]
         unsafe {
             SetTimer(self.hwnd, TIMER_TOAST, 4000, None);
         }
+        #[cfg(target_os = "linux")]
+        self.start_toast_timer();
         self.invalidate();
     }
 
@@ -2072,7 +2330,7 @@ impl App {
         c.text(hint, R::new(x, by, cancel.x - x - self.p(8), bh), fo.tiny, th().faint, LEFT);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "The checkbox row draws into the canvas and registers its hit target.")]
     fn check_row(&self, c: &mut Canvas, f: &mut Frame, r: R, label: &str, dot: Option<u32>, on: bool, hit: Hit) {
         let fo = &self.fonts;
         let full = R::new(0, 0, self.client.0, self.client.1);
@@ -2083,7 +2341,7 @@ impl App {
         let bx = R::new(r.x + self.p(8), r.y + (r.h - self.p(18)) / 2, self.p(18), self.p(18));
         if on {
             c.rrect(bx, self.p(5) as f32, th().accent);
-            c.text("\u{E73E}", bx, fo.icon_sm, 0xFFFFFFFF, CENTER);
+            c.text(IC_TICK, bx, fo.icon_sm, 0xFFFFFFFF, CENTER);
         } else {
             c.panel(bx, self.p(5) as f32, th().field, th().faint);
         }
@@ -2096,6 +2354,7 @@ impl App {
         f.hit(r, &full, hit);
     }
 
+    #[cfg(target_os = "windows")]
     fn key(&mut self, vk: u16) -> Deferred {
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
         match vk {
@@ -2139,6 +2398,7 @@ impl App {
         Deferred::Nothing
     }
 
+    #[cfg(target_os = "windows")]
     fn edit_changed(&mut self, id: usize) {
         let h = match id {
             ID_SEARCH => self.search,
@@ -2146,7 +2406,10 @@ impl App {
             ID_TO => self.to_edit,
             _ => return,
         };
-        let text = window_text(h);
+        self.update_edit(id, window_text(h));
+    }
+
+    fn update_edit(&mut self, id: usize, text: String) {
         match id {
             ID_SEARCH => {
                 self.query = text;
@@ -2170,6 +2433,7 @@ impl App {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn window_text(h: HWND) -> String {
     let n = unsafe { GetWindowTextLengthW(h) };
     let mut buf = vec![0u16; n as usize + 1];
@@ -2177,6 +2441,7 @@ fn window_text(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..got.max(0) as usize])
 }
 
+#[cfg(target_os = "windows")]
 pub fn copy_text(hwnd: HWND, text: &str) {
     use windows_sys::Win32::System::DataExchange::*;
     use windows_sys::Win32::System::Memory::*;
@@ -2199,6 +2464,7 @@ pub fn copy_text(hwnd: HWND, text: &str) {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn save_dialog(hwnd: HWND, default_name: &str) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut file = [0u16; 520];
@@ -2227,6 +2493,7 @@ fn save_dialog(hwnd: HWND, default_name: &str) -> Option<PathBuf> {
 }
 
 /// Windows' colour picker, seeded with `current` (0xAARRGGBB).
+#[cfg(target_os = "windows")]
 fn pick_color(hwnd: HWND, current: u32) -> Option<u32> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     thread_local! {
@@ -2247,11 +2514,13 @@ fn pick_color(hwnd: HWND, current: u32) -> Option<u32> {
     })
 }
 
+#[cfg(target_os = "windows")]
 fn is_admin() -> bool {
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
 }
 
 /// Starts a second, elevated copy through the UAC prompt. True if it started.
+#[cfg(target_os = "windows")]
 fn relaunch_as_admin(hwnd: HWND) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = wide(&exe.to_string_lossy());
@@ -2263,6 +2532,7 @@ fn relaunch_as_admin(hwnd: HWND) -> bool {
 }
 
 /// Title bar colours that follow the theme.
+#[cfg(target_os = "windows")]
 unsafe fn style_window(hwnd: HWND) {
     let dark: i32 = th().dark as i32;
     DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const _, 4);
@@ -2272,6 +2542,7 @@ unsafe fn style_window(hwnd: HWND) {
     DwmSetWindowAttribute(hwnd, 36, &text as *const u32 as *const _, 4);
 }
 
+#[cfg(target_os = "windows")]
 fn run_deferred(hwnd: HWND, d: Deferred) {
     match d {
         Deferred::Nothing => {}
@@ -2317,6 +2588,7 @@ fn run_deferred(hwnd: HWND, d: Deferred) {
     }
 }
 
+#[cfg(target_os = "windows")]
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
@@ -2443,6 +2715,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// The window icon, drawn in code so the binary needs no resource compiler.
+#[cfg(target_os = "windows")]
 fn make_icon(size: i32) -> HICON {
     let px = crate::icon::pixels(size as u32);
     unsafe {
@@ -2456,6 +2729,7 @@ fn make_icon(size: i32) -> HICON {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub fn run() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2537,56 +2811,17 @@ pub fn run() {
         let to_edit = make_edit(ID_TO, "YYYY-MM-DD");
 
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let today = time::today();
-        let mut app = App {
-            hwnd,
-            scale: dpi as f32 / 96.0,
-            fonts: Fonts::new(dpi as f32 / 96.0),
-            canvas: None,
-            client: (0, 0),
-            sessions: Vec::new(),
-            found: Vec::new(),
-            price_sources: Vec::new(),
-            scanning: false,
-            scan_info: None,
-            notes: Vec::new(),
-            range: settings.as_ref().map_or(RangeKind::M3, |s| s.range),
-            custom: settings.as_ref().map_or((today - 29, today), |s| (s.custom_from, s.custom_to)),
-            provider: None,
-            client_filter: None,
-            query: String::new(),
-            tab: settings.as_ref().map_or(Tab::Folders, |s| s.tab),
-            sort: settings.as_ref().map_or(SortKey::Updated, |s| s.sort),
-            desc: settings.as_ref().is_none_or(|s| s.desc),
-            expanded: HashSet::new(),
-            selected: HashSet::new(),
-            scroll: 0,
-            max_scroll: 0,
-            hits: Vec::new(),
-            hover: None,
-            mouse: (-1, -1),
-            tracking: false,
-            menu: None,
-            toast: None,
-            derived: Derived::default(),
-            dirty: true,
-            theme: base,
-            last_dark: settings.as_ref().map_or(theme::Base::Midnight, |s| if s.last_dark.is_dark() { s.last_dark } else { theme::Base::Midnight }),
+        let mut app = App::new(
+            settings.as_ref(),
+            base,
             accent,
-            chart_mode: settings.as_ref().map_or(ChartMode::Agents, |s| s.chart),
+            dpi as f32 / 96.0,
+            hwnd,
             admin,
-            search_hidden: false,
-            scroll_to: 0,
-            scroll_tick: None,
-            hot_rects: std::cell::RefCell::new(Vec::new()),
-            tip_rects: Vec::new(),
-            export: settings.as_ref().map(|s| s.export.clone()).unwrap_or_default(),
-            export_open: false,
-            back: None,
             search,
             from_edit,
             to_edit,
-        };
+        );
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         app.client = (rc.right, rc.bottom);

@@ -11,14 +11,23 @@ use std::fs;
 use std::path::Path;
 
 pub fn jobs(home: &Path, out: &mut Vec<Job>) {
-    let Ok(rd) = fs::read_dir(home.join(".gemini").join("tmp")) else { return };
+    let Ok(rd) = fs::read_dir(super::gemini_dir(home).join("tmp")) else {
+        return;
+    };
     for proj in rd.flatten() {
-        let Ok(chats) = fs::read_dir(proj.path().join("chats")) else { continue };
+        let Ok(chats) = fs::read_dir(proj.path().join("chats")) else {
+            continue;
+        };
         for e in chats.flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "json") {
                 let stamp = stamp_of(std::slice::from_ref(&p));
-                out.push(Job { key: p.clone(), files: vec![p], stamp, kind: Kind::Gemini });
+                out.push(Job {
+                    key: p.clone(),
+                    files: vec![p],
+                    stamp,
+                    kind: Kind::Gemini,
+                });
             }
         }
     }
@@ -89,7 +98,11 @@ pub fn parse(job: &Job) -> Option<Session> {
     let text = fs::read_to_string(&job.key).ok()?;
     let chat: ChatFile = serde_json::from_str(&text).ok()?;
     let mut started = chat.start_time.as_deref().and_then(parse_iso).unwrap_or(0);
-    let mut updated = chat.last_updated.as_deref().and_then(parse_iso).unwrap_or(0);
+    let mut updated = chat
+        .last_updated
+        .as_deref()
+        .and_then(parse_iso)
+        .unwrap_or(0);
     let mut first_prompt = None;
     let mut buckets: HashMap<(i32, String), Usage> = HashMap::new();
     let mut messages = 0;
@@ -136,16 +149,25 @@ pub fn parse(job: &Job) -> Option<Session> {
     }
     let mut buckets: Vec<Bucket> = buckets
         .into_iter()
-        .map(|((day, model), usage)| Bucket { day, model, usage, reported_cost: None, cost: None })
+        .map(|((day, model), usage)| Bucket {
+            day,
+            model,
+            usage,
+            reported_cost: None,
+            cost: None,
+        })
         .collect();
     buckets.sort_by_key(|b| b.day);
     Some(Session {
         provider: Provider::GeminiCli,
         client: "Gemini CLI".to_string(),
-        id: chat
-            .session_id
-            .clone()
-            .unwrap_or_else(|| job.key.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
+        id: chat.session_id.clone().unwrap_or_else(|| {
+            job.key
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        }),
         title: chat
             .summary
             .as_deref()

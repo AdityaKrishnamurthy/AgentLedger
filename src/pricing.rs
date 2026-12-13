@@ -4,6 +4,7 @@
 //!   2. the built-in Anthropic table below
 //!   3. LiteLLM's public price list, if T3 Code has cached a copy locally
 //!   4. a small built-in table for common OpenAI / Google models
+//!
 //! Nothing is fetched from the network.
 
 use crate::model::Usage;

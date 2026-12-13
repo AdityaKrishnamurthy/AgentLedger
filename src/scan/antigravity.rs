@@ -32,18 +32,38 @@ struct Home {
 /// The app's and the CLI's own folders, plus the private homes T3 Code gives
 /// the Antigravity agent it drives (`~/.t3/userdata/providers/antigravity/*`).
 fn homes(home: &Path) -> Vec<Home> {
-    let gem = home.join(".gemini");
+    let gem = super::gemini_dir(home);
     let mut v = vec![
-        Home { dir: gem.join("antigravity"), cli: false, client: "Antigravity" },
-        Home { dir: gem.join("antigravity-cli"), cli: true, client: "Antigravity CLI" },
-        Home { dir: gem.join("antigravity-ide"), cli: false, client: "Antigravity" },
+        Home {
+            dir: gem.join("antigravity"),
+            cli: false,
+            client: "Antigravity",
+        },
+        Home {
+            dir: gem.join("antigravity-cli"),
+            cli: true,
+            client: "Antigravity CLI",
+        },
+        Home {
+            dir: gem.join("antigravity-ide"),
+            cli: false,
+            client: "Antigravity",
+        },
     ];
-    let t3 = home.join(".t3").join("userdata").join("providers").join("antigravity");
+    let t3 = home
+        .join(".t3")
+        .join("userdata")
+        .join("providers")
+        .join("antigravity");
     if let Ok(rd) = std::fs::read_dir(t3) {
         for e in rd.flatten() {
             let acp = e.path().join("antigravity-acp");
             if acp.is_dir() {
-                v.push(Home { dir: acp, cli: true, client: "T3 Code" });
+                v.push(Home {
+                    dir: acp,
+                    cli: true,
+                    client: "T3 Code",
+                });
             }
         }
     }
@@ -65,12 +85,21 @@ fn first_workspace(uris: &str) -> String {
         .and_then(|v| v.into_iter().next())
         .unwrap_or_default();
     let path = first.strip_prefix("file:///").unwrap_or(&first);
+    #[cfg(target_os = "linux")]
+    let path = if path.as_bytes().get(1) == Some(&b':') {
+        path
+    } else {
+        first.strip_prefix("file://").unwrap_or(&first)
+    };
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&path[i + 1..i + 3], 16) {
+            if let Some(b) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            {
                 out.push(b);
                 i += 3;
                 continue;
@@ -134,7 +163,9 @@ fn usage_of(u: &Msg) -> Usage {
 }
 
 fn call_key(u: &Msg) -> Option<String> {
-    [11, 12, 7].iter().find_map(|&k| u.text(k).map(|t| format!("{k}:{t}")))
+    [11, 12, 7]
+        .iter()
+        .find_map(|&k| u.text(k).map(|t| format!("{k}:{t}")))
 }
 
 fn timestamp(m: &Msg) -> i64 {
@@ -195,7 +226,9 @@ impl Calls {
             let mut q = st.query([])?;
             while let Some(r) = q.next()? {
                 let idx: i64 = r.get(0)?;
-                let ValueRef::Blob(b) = r.get_ref(1)? else { continue };
+                let ValueRef::Blob(b) = r.get_ref(1)? else {
+                    continue;
+                };
                 let Some(m) = Msg::parse(b) else { continue };
                 let ts = timestamp(&m);
                 if ts > 0 {
@@ -205,7 +238,14 @@ impl Calls {
                     let Some(u) = Msg::parse(ub) else { continue };
                     let usage = usage_of(&u);
                     if !usage.is_zero() {
-                        self.add(call_key(&u), Call { ts, model: u.int(1), usage });
+                        self.add(
+                            call_key(&u),
+                            Call {
+                                ts,
+                                model: u.int(1),
+                                usage,
+                            },
+                        );
                     }
                 }
             }
@@ -215,7 +255,9 @@ impl Calls {
         let mut q = st.query([])?;
         while let Some(r) = q.next()? {
             let idx: i64 = r.get(0)?;
-            let ValueRef::Blob(b) = r.get_ref(1)? else { continue };
+            let ValueRef::Blob(b) = r.get_ref(1)? else {
+                continue;
+            };
             let Some(top) = Msg::parse(b) else { continue };
             let Some(g) = top.msg(1) else { continue };
             let ts = step_ts.range(..=idx).next_back().map_or(0, |(_, t)| *t);
@@ -267,7 +309,11 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
                     let source = text(r.get_ref(6)?);
                     if !source.is_empty() && e.client != "T3 Code" {
                         e.cli = source.to_ascii_uppercase().contains("CLI");
-                        e.client = if e.cli { "Antigravity CLI" } else { "Antigravity" };
+                        e.client = if e.cli {
+                            "Antigravity CLI"
+                        } else {
+                            "Antigravity"
+                        };
                     }
                 }
             }
@@ -280,7 +326,9 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
 
     // Conversations with a database but no summary row still count.
     for h in &homes {
-        let Ok(rd) = std::fs::read_dir(h.dir.join("conversations")) else { continue };
+        let Ok(rd) = std::fs::read_dir(h.dir.join("conversations")) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().is_none_or(|x| x != "db") {
@@ -292,7 +340,9 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
                     .ok()
                     .and_then(|m| m.modified().ok())
                     .map_or(0, crate::time::system_time);
-                let e = found.entry(id.to_string()).or_insert_with(|| Summary::empty(h, modified));
+                let e = found
+                    .entry(id.to_string())
+                    .or_insert_with(|| Summary::empty(h, modified));
                 if e.folder.is_empty() {
                     if let Some(cwd) = meta_cwd(&p.with_extension("meta")) {
                         e.folder = cwd;
@@ -345,7 +395,11 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
             let ts = if c.ts > 0 { c.ts } else { s.modified };
             started = started.min(ts);
             updated = updated.max(ts);
-            let model = calls.names.get(&c.model).cloned().unwrap_or_else(|| "gemini".to_string());
+            let model = calls
+                .names
+                .get(&c.model)
+                .cloned()
+                .unwrap_or_else(|| "gemini".to_string());
             per.entry((local_day(ts), model)).or_default().add(&c.usage);
         }
         if updated <= 0 {
@@ -357,7 +411,13 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
         }
         let mut buckets: Vec<Bucket> = per
             .into_iter()
-            .map(|((day, model), usage)| Bucket { day, model, usage, reported_cost: None, cost: None })
+            .map(|((day, model), usage)| Bucket {
+                day,
+                model,
+                usage,
+                reported_cost: None,
+                cost: None,
+            })
             .collect();
         buckets.sort_by(|a, b| a.day.cmp(&b.day).then_with(|| a.model.cmp(&b.model)));
 
@@ -368,7 +428,11 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
         } else {
             "Untitled conversation".to_string()
         };
-        let provider = if s.cli { Provider::AntigravityCli } else { Provider::Antigravity };
+        let provider = if s.cli {
+            Provider::AntigravityCli
+        } else {
+            Provider::Antigravity
+        };
         let client = s.client;
         out.push(Session {
             provider,
@@ -383,7 +447,11 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
             buckets,
             tracks_tokens: true,
             messages: if s.steps > 0 { s.steps } else { n_calls },
-            db: if s.dbs.is_empty() { None } else { Some(DbRef::Antigravity { summaries: s.dbs }) },
+            db: if s.dbs.is_empty() {
+                None
+            } else {
+                Some(DbRef::Antigravity { summaries: s.dbs })
+            },
         });
     }
 }
@@ -392,18 +460,48 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
 pub fn forget(id: &str, summaries: &[PathBuf]) -> Result<(), String> {
     for db in summaries {
         let c = rusqlite::Connection::open(db).map_err(|e| e.to_string())?;
-        let _ = c.busy_timeout(std::time::Duration::from_secs(3));
-        c.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [id])
-            .map_err(|e| format!("Antigravity's index is busy ({e}). Close Antigravity and try again."))?;
+        c.busy_timeout(std::time::Duration::from_secs(3))
+            .map_err(|e| e.to_string())?;
+        c.execute(
+            "DELETE FROM conversation_summaries WHERE conversation_id = ?1",
+            [id],
+        )
+        .map_err(|e| {
+            format!("Antigravity's index is busy ({e}). Close Antigravity and try again.")
+        })?;
         // Optional tables: not every version has them.
-        let _ = c.execute("DELETE FROM conversation_parents WHERE conversation_id = ?1", [id]);
-        let _ = c.execute("DELETE FROM conversations_fts WHERE conversation_id = ?1", [id]);
+        let _ = c.execute(
+            "DELETE FROM conversation_parents WHERE conversation_id = ?1",
+            [id],
+        );
+        let _ = c.execute(
+            "DELETE FROM conversations_fts WHERE conversation_id = ?1",
+            [id],
+        );
     }
     Ok(())
 }
 
+fn mtime(p: &Path) -> Option<i64> {
+    let t = std::fs::metadata(p).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decodes_linux_workspace_uris() {
+        assert_eq!(
+            super::first_workspace(r#"["file:///home/me/My%20App"]"#),
+            "/home/me/My App"
+        );
+        assert_eq!(
+            super::first_workspace(r#"["file:///home/%🦀"]"#),
+            "/home/%🦀"
+        );
+    }
+
     #[test]
     fn decodes_workspace_uris() {
         assert_eq!(
@@ -424,7 +522,7 @@ mod tests {
         )
         .unwrap();
         drop(c);
-        super::forget("b", &[db.clone()]).unwrap();
+        super::forget("b", std::slice::from_ref(&db)).unwrap();
         let c = rusqlite::Connection::open(&db).unwrap();
         let left: Vec<String> = c
             .prepare("SELECT conversation_id FROM conversation_summaries")
@@ -444,11 +542,9 @@ mod tests {
         let b = [0x10, 100, 0x18, 5, 0x28, 0x84, 0x07, 0x48, 40, 0x50, 20];
         let m = super::Msg::parse(&b).unwrap();
         let u = super::usage_of(&m);
-        assert_eq!((u.input, u.output, u.cache_read, u.reasoning), (100, 60, 900, 40));
+        assert_eq!(
+            (u.input, u.output, u.cache_read, u.reasoning),
+            (100, 60, 900, 40)
+        );
     }
-}
-
-fn mtime(p: &Path) -> Option<i64> {
-    let t = std::fs::metadata(p).ok()?.modified().ok()?;
-    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
 }

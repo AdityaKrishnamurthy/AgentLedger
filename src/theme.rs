@@ -122,7 +122,7 @@ pub fn build(base: Base, accent: Option<u32>) -> Theme {
         primary: blend(side, accent, if dark { 0.16 } else { 0.12 }),
         primary_hot: blend(side, accent, if dark { 0.24 } else { 0.2 }),
         primary_line: blend(side, accent, if dark { 0.32 } else { 0.35 }),
-        mark: if dark { 0xFF1F2430 } else { 0xFF1F2430 },
+        mark: 0xFF1F2430,
         wash: if dark { 0x0CFFFFFF } else { 0x0A000000 },
         shadow: if dark { 0xFF000000 } else { 0xFF3A4252 },
     }

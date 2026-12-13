@@ -1,6 +1,6 @@
 # Agent Ledger
 
-**A tiny, local-only Windows app for tracking AI coding agent sessions, tokens, disk usage, and estimated API cost.**
+**A tiny, local-only desktop app for tracking AI coding agent sessions, tokens, disk usage, and estimated API cost.**
 
 - **Small & Fast** — A ~3 MB native Win32 executable with ~4 MB private memory usage while open.
 - **Quiet** — No background service, no tray icon, and no startup entry. Scans local logs only when opened or on `F5`.
@@ -8,7 +8,26 @@
 
 ---
 
+## Screenshots
+
+| Dark theme (X11) | Light theme (Wayland) |
+|---|---|
+| ![Agent Ledger dark theme on X11](https://raw.githubusercontent.com/Omprakash-p06/AgentLedger/a71f059c8bcd837875657d4e8fba8dcb9b892459/agentledger-x11-dark.png) | ![Agent Ledger light theme on Wayland](https://raw.githubusercontent.com/Omprakash-p06/AgentLedger/a71f059c8bcd837875657d4e8fba8dcb9b892459/agentledger-wayland-light.png) |
+
+<details>
+<summary>HiDPI (2× scale on X11)</summary>
+
+![Agent Ledger at 2× HiDPI scale on X11](https://raw.githubusercontent.com/Omprakash-p06/AgentLedger/a71f059c8bcd837875657d4e8fba8dcb9b892459/agentledger-x11-hidpi.png)
+
+</details>
+
+---
+
 ## Install
+
+For Linux, use the [build and install instructions](#linux).
+
+### Windows
 
 Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/releases):
 
@@ -33,6 +52,7 @@ Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/rele
 | **Gemini CLI** | `~/.gemini/tmp/*/chats` | Yes | List price | Recycle Bin |
 | **OpenCode** | `~/.local/share/opencode/opencode.db` | Yes | Reported by OpenCode | `opencode session delete` |
 
+- On Linux, the scanners also honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME` (the parent of `.gemini`), and `XDG_DATA_HOME` for OpenCode.
 - Agents with no sessions in the selected range are hidden from the sidebar.
 - Client wrappers like **T3 Code** appear under **Clients**, so you can filter by either client or underlying agent.
 - **Accounting:** Claude Code messages are deduplicated per message and request ID (keeping the largest value per token kind, with advisor calls added on their own model). Antigravity protobuf usage in `steps` and `gen_metadata` is deduplicated by ID.
@@ -44,15 +64,15 @@ Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/rele
 
 - **Time ranges & filtering** — 1, 2, 3, and 6 months, 1 year, all time, or custom dates; filter by agent and client; search across sessions and folders.
 - **Token breakdown & pricing** — Input, cache read, cache write, output, and reasoning tokens (with hover tooltips), readable model names, and API cost estimates using:
-  1. Custom overrides in `%LOCALAPPDATA%\AgentLedger\prices.json`
+  1. Custom overrides in `prices.json` in the [configuration directory](#architecture--local-files)
   2. Published Anthropic Claude prices (including 5-minute and 1-hour cache writes)
   3. Cached LiteLLM price list (if present from T3 Code)
   4. Built-in fallbacks for common OpenAI and Gemini models
 - **Charts & tables** — Three chart views (tokens per day by agent, by token type, or running total **Progress**) plus sortable **Folders**, **Sessions**, and **Models** tables.
-- **Safe cleanup** — Delete selected sessions, all sessions in a folder, sessions older than 30 days, or empty sessions. Files go to the **Recycle Bin** (except OpenCode, which uses `opencode session delete`). Sessions written in the last 10 minutes are marked **Live** and protected. Close Antigravity before deleting its conversations.
-- **Themes & rendering** — Midnight, Graphite, Light, and Sand themes with 6 accent presets or any custom color, DirectWrite ClearType text rendering, label caching, and eased scrolling.
+- **Safe cleanup** — Delete selected sessions, all sessions in a folder, sessions older than 30 days, or empty sessions. Files go to the **Recycle Bin** on Windows or **Trash** on Linux (except OpenCode, which uses `opencode session delete`). Sessions written in the last 10 minutes are marked **Live** and protected. Close Antigravity before deleting its conversations.
+- **Themes & rendering** — Midnight, Graphite, Light, and Sand themes with 6 accent presets or any custom color, DirectWrite on Windows, Pango on Linux, label caching, and eased scrolling.
 - **Share card export** — Export a 2400×1260 PNG (2× of 1200×630) and copy it to the clipboard, with remembered options for date range, agents, cost, and top models.
-- **Elevated relaunch** — **Restart as administrator** in the gear menu relaunches via UAC when reading logs written by another account or elevated agent.
+- **Elevated relaunch (Windows)** — **Restart as administrator** in the gear menu relaunches via UAC when reading logs written by another account or elevated agent.
 
 ### Keyboard Shortcuts
 
@@ -91,7 +111,9 @@ Create `%LOCALAPPDATA%\AgentLedger\prices.json` with prices in USD per million t
 
 ## Build from Source
 
-Requires Rust 1.82+ with the MSVC toolchain:
+### Windows
+
+Use stable Rust with the MSVC toolchain:
 
 ```powershell
 cargo build --release
@@ -104,13 +126,40 @@ To package the installer, portable executable, and `SHA256SUMS.txt` into `dist\`
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
+### Linux
+
+Install stable Rust and your distribution's build dependencies:
+
+| Distribution | Command |
+| --- | --- |
+| Debian / Ubuntu | `sudo apt install build-essential pkg-config libgtk-3-dev libpango1.0-dev` |
+| Arch Linux | `sudo pacman -S --needed base-devel gtk3 pango` |
+| Fedora | `sudo dnf install gcc glibc-devel pkgconf-pkg-config gtk3-devel pango-devel` |
+
+```sh
+cargo build --locked --release
+./target/release/agent-ledger
+```
+
+GTK supports both X11 and Wayland. If you run a prebuilt binary, install your distribution's GTK 3 runtime (`libgtk-3-0` or `libgtk-3-0t64` on Debian/Ubuntu, `gtk3` on Arch/Fedora).
+
+To package and install a per-user copy with an application launcher:
+
+```sh
+./scripts/package-linux.sh
+tar -xzf "dist/agent-ledger-linux-$(uname -m).tar.gz"
+"./agent-ledger-linux-$(uname -m)/install.sh"
+```
+
+The installer puts the binary in `~/.local/bin` and the launcher and icon in `$XDG_DATA_HOME` (default `~/.local/share`).
+
 ---
 
 ## Architecture & Local Files
 
-- **No UI framework** — Raw Win32 window with a strip-blitted software canvas (~0.5 MB back buffer) and DirectWrite ClearType text rendering.
+- **Shared software canvas** — Win32 and DirectWrite on Windows, GTK 3 and Pango on Linux. Both use the same layout, theme and drawing code.
 - **Fast cached parsing** — Log files are parsed in parallel and cached by file size and modification time, keeping subsequent opens to tens of milliseconds.
-- **Data directory** — All app files live under `%LOCALAPPDATA%\AgentLedger`:
+- **Local files** — Windows uses `%LOCALAPPDATA%\AgentLedger`. Linux stores settings and price overrides under `${XDG_CONFIG_HOME:-~/.config}/agent-ledger` and the scan cache under `${XDG_CACHE_HOME:-~/.cache}/agent-ledger`.
   - `cache.json` — Parsed session summaries (safe to delete)
   - `settings.json` — Saved theme, range, tab, sort, and export preferences
   - `prices.json` — Optional user price overrides
