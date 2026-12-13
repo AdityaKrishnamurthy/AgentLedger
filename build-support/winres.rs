@@ -43,9 +43,7 @@ fn entry(res: &mut Vec<u8>, kind: u16, name: u16, flags: u16, lang: u16, data: &
     res.extend(0u32.to_le_bytes()); // version
     res.extend(0u32.to_le_bytes()); // characteristics
     res.extend(data);
-    while res.len() % 4 != 0 {
-        res.push(0);
-    }
+    res.resize(res.len().next_multiple_of(4), 0);
 }
 
 /// An icon image as a bottom-up 32-bit DIB with an empty AND mask (alpha does the work).
@@ -63,7 +61,7 @@ fn dib(px: &[u32], s: u32) -> Vec<u8> {
         }
     }
     let mask_row = s.div_ceil(32) * 4;
-    d.extend(std::iter::repeat(0u8).take((mask_row * s) as usize));
+    d.resize(d.len() + (mask_row * s) as usize, 0);
     d
 }
 

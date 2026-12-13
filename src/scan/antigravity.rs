@@ -460,7 +460,8 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
 pub fn forget(id: &str, summaries: &[PathBuf]) -> Result<(), String> {
     for db in summaries {
         let c = rusqlite::Connection::open(db).map_err(|e| e.to_string())?;
-        let _ = c.busy_timeout(std::time::Duration::from_secs(3));
+        c.busy_timeout(std::time::Duration::from_secs(3))
+            .map_err(|e| e.to_string())?;
         c.execute(
             "DELETE FROM conversation_summaries WHERE conversation_id = ?1",
             [id],
@@ -479,6 +480,11 @@ pub fn forget(id: &str, summaries: &[PathBuf]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn mtime(p: &Path) -> Option<i64> {
+    let t = std::fs::metadata(p).ok()?.modified().ok()?;
+    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
 }
 
 #[cfg(test)]
@@ -516,7 +522,7 @@ mod tests {
         )
         .unwrap();
         drop(c);
-        super::forget("b", &[db.clone()]).unwrap();
+        super::forget("b", std::slice::from_ref(&db)).unwrap();
         let c = rusqlite::Connection::open(&db).unwrap();
         let left: Vec<String> = c
             .prepare("SELECT conversation_id FROM conversation_summaries")
@@ -541,9 +547,4 @@ mod tests {
             (100, 60, 900, 40)
         );
     }
-}
-
-fn mtime(p: &Path) -> Option<i64> {
-    let t = std::fs::metadata(p).ok()?.modified().ok()?;
-    Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
 }

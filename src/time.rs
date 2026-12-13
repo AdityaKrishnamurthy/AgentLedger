@@ -112,7 +112,9 @@ pub fn local_offset() -> i64 {
             if libc::localtime_r(&timestamp, local.as_mut_ptr()).is_null() {
                 0
             } else {
-                i64::from(local.assume_init().tm_gmtoff)
+                #[allow(clippy::useless_conversion, reason = "tm_gmtoff is narrower on some Linux targets")]
+                let offset: i64 = local.assume_init().tm_gmtoff.into();
+                offset
             }
         }
     })

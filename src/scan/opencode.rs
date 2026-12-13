@@ -44,7 +44,7 @@ pub fn open_ro(path: &Path) -> rusqlite::Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let _ = c.execute_batch("PRAGMA cache_size=-256; PRAGMA query_only=1;");
+    c.execute_batch("PRAGMA cache_size=-256; PRAGMA query_only=1;")?;
     Ok(c)
 }
 
@@ -102,7 +102,8 @@ pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
         .collect();
     let root_of = |id: &str| root(&parent, id);
 
-    let mut buckets: HashMap<String, HashMap<(i32, String), (Usage, f64)>> = HashMap::new();
+    type DailyUsage = HashMap<(i32, String), (Usage, f64)>;
+    let mut buckets: HashMap<String, DailyUsage> = HashMap::new();
     let mut messages: HashMap<String, u32> = HashMap::new();
     let mut bytes: HashMap<String, u64> = HashMap::new();
     {

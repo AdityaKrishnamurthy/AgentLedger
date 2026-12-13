@@ -71,7 +71,8 @@ pub fn home() -> PathBuf {
 fn agent_home(variable: &str, fallback: PathBuf) -> PathBuf {
     std::env::var_os(variable)
         .filter(|value| !value.is_empty())
-        .map_or(fallback, PathBuf::from)
+        .and_then(|value| std::path::absolute(value).ok())
+        .unwrap_or(fallback)
 }
 
 fn gemini_dir(home: &Path) -> PathBuf {
@@ -301,7 +302,7 @@ pub fn scan_all() -> ScanResult {
         }
     }
 
-    sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated));
     let found: BTreeSet<Provider> = sessions.iter().map(|s| s.provider).collect();
     if found.is_empty() {
         #[cfg(target_os = "windows")]

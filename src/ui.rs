@@ -2330,7 +2330,7 @@ impl App {
         c.text(hint, R::new(x, by, cancel.x - x - self.p(8), bh), fo.tiny, th().faint, LEFT);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "The checkbox row draws into the canvas and registers its hit target.")]
     fn check_row(&self, c: &mut Canvas, f: &mut Frame, r: R, label: &str, dot: Option<u32>, on: bool, hit: Hit) {
         let fo = &self.fonts;
         let full = R::new(0, 0, self.client.0, self.client.1);
