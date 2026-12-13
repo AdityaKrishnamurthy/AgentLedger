@@ -1,6 +1,6 @@
 [package]
 name = "agent-ledger-setup"
-version = "0.2.2"
+version = "1.0.0"
 edition = "2021"
 description = "Per-user installer for Agent Ledger"
 license = "MIT"
