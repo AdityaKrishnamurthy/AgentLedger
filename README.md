@@ -8,6 +8,21 @@
 
 ---
 
+## Screenshots
+
+| Dark theme (X11) | Light theme (Wayland) |
+|---|---|
+| ![Agent Ledger dark theme on X11](https://raw.githubusercontent.com/Omprakash-p06/AgentLedger/a71f059c8bcd837875657d4e8fba8dcb9b892459/agentledger-x11-dark.png) | ![Agent Ledger light theme on Wayland](https://raw.githubusercontent.com/Omprakash-p06/AgentLedger/a71f059c8bcd837875657d4e8fba8dcb9b892459/agentledger-wayland-light.png) |
+
+<details>
+<summary>HiDPI (2× scale on X11)</summary>
+
+![Agent Ledger at 2× HiDPI scale on X11](https://raw.githubusercontent.com/Omprakash-p06/AgentLedger/a71f059c8bcd837875657d4e8fba8dcb9b892459/agentledger-x11-hidpi.png)
+
+</details>
+
+---
+
 ## Install
 
 For Linux, use the [build and install instructions](#linux).
