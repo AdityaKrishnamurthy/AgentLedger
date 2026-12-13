@@ -25,6 +25,7 @@ Options:
 #[cfg(target_os = "windows")]
 fn attach_console() {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // SAFETY: ATTACH_PARENT_PROCESS is the documented selector for the parent console.
     unsafe {
         AttachConsole(ATTACH_PARENT_PROCESS);
     }
@@ -69,12 +70,6 @@ pub fn run(args: &[String]) {
             desc: true,
         },
     );
-    #[cfg(target_os = "linux")]
-    if value("--card").is_some() {
-        eprintln!("Card export is unavailable on Linux");
-        return;
-    }
-    #[cfg(target_os = "windows")]
     if let Some(path) = value("--card") {
         let cost = !args.iter().any(|a| a == "--no-cost");
         let models = !args.iter().any(|a| a == "--no-models");

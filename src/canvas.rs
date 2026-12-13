@@ -7,6 +7,7 @@
 //! This keeps the back buffer near half a megabyte even on 4K screens.
 
 pub use crate::text::Font;
+#[cfg(target_os = "windows")]
 use windows_sys::Win32::Graphics::Gdi::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +46,7 @@ impl R {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub fn colorref(c: u32) -> u32 {
     ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
@@ -96,10 +98,16 @@ thread_local! {
 }
 
 pub struct Canvas {
+    #[cfg(target_os = "windows")]
     pub dc: HDC,
+    #[cfg(target_os = "windows")]
     bmp: HBITMAP,
+    #[cfg(target_os = "windows")]
     old: HGDIOBJ,
+    #[cfg(target_os = "windows")]
     px: *mut u32,
+    #[cfg(target_os = "linux")]
+    pixels: Vec<u32>,
     stride: i32,
     rows: i32,
     /// Logical width being drawn (the window width).
@@ -115,6 +123,7 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    #[cfg(target_os = "windows")]
     pub fn new() -> Canvas {
         let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
         unsafe {
@@ -135,6 +144,40 @@ impl Canvas {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn new() -> Self {
+        Self {
+            pixels: Vec::new(),
+            stride: 0,
+            rows: 0,
+            w: 0,
+            oy: 0,
+            sh: 0,
+            clip: R::default(),
+            zoom: 1,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn ensure(&mut self, w: i32, h: i32) {
+        self.w = w;
+        if w > self.stride || h > self.rows {
+            self.stride = w;
+            self.rows = h;
+            self.pixels.resize(w as usize * h as usize, 0);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn ready(&self) -> bool {
+        !self.px.is_null()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ready(&self) -> bool {
+        !self.pixels.is_empty()
+    }
+
     fn z(&self, r: R) -> R {
         if self.zoom == 1 {
             r
@@ -144,6 +187,7 @@ impl Canvas {
     }
 
     /// Makes sure a `w` x `h` strip fits, growing the DIB only when needed.
+    #[cfg(target_os = "windows")]
     pub fn ensure(&mut self, w: i32, h: i32) {
         self.w = w;
         if w <= self.stride && h <= self.rows && !self.bmp.is_null() {
@@ -182,6 +226,7 @@ impl Canvas {
 
     pub fn set_clip(&mut self, r: R) {
         self.clip = r.intersect(&self.strip());
+        #[cfg(target_os = "windows")]
         unsafe {
             let rgn = CreateRectRgn(self.clip.x, self.clip.y - self.oy, self.clip.right(), self.clip.bottom() - self.oy);
             SelectClipRgn(self.dc, rgn);
@@ -201,18 +246,31 @@ impl Canvas {
     #[inline]
     fn put(&mut self, x: i32, y: i32, c: u32, a: u32) {
         let i = ((y - self.oy) * self.stride + x) as usize;
+        #[cfg(target_os = "windows")]
         unsafe {
             let p = self.px.add(i);
+            *p = if a >= 256 {
+                c | 0xFF00_0000
+            } else {
+                mix(*p, c, a)
+            };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let p = &mut self.pixels[i];
             *p = if a >= 256 { c | 0xFF00_0000 } else { mix(*p, c, a) };
         }
     }
 
     pub fn fill(&mut self, r: R, c: u32) {
         let r = self.z(r).intersect(&self.clip);
-        if r.is_empty() || self.px.is_null() {
+        if r.is_empty() || !self.ready() {
             return;
         }
-        unsafe { GdiFlush() };
+        #[cfg(target_os = "windows")]
+        unsafe {
+            GdiFlush()
+        };
         let a = ((c >> 24) * 256 + 127) / 255;
         if a >= 256 {
             let solid = c | 0xFF00_0000;
@@ -232,10 +290,13 @@ impl Canvas {
     pub fn rrect(&mut self, r: R, radius: f32, c: u32) {
         let (r, radius) = (self.z(r), radius * self.zoom as f32);
         let vis = r.intersect(&self.clip);
-        if vis.is_empty() || self.px.is_null() {
+        if vis.is_empty() || !self.ready() {
             return;
         }
-        unsafe { GdiFlush() };
+        #[cfg(target_os = "windows")]
+        unsafe {
+            GdiFlush()
+        };
         let rad = radius.min(r.w as f32 / 2.0).min(r.h as f32 / 2.0).max(0.0);
         let ca = (c >> 24) as f32 / 255.0;
         let (l, t) = (r.x as f32 + rad, r.y as f32 + rad);
@@ -296,10 +357,13 @@ impl Canvas {
     pub fn glow(&mut self, cx: i32, cy: i32, radius: i32, c: u32, max_alpha: f32) {
         let (cx, cy, radius) = (cx * self.zoom, cy * self.zoom, radius * self.zoom);
         let r = R::new(cx - radius, cy - radius, radius * 2, radius * 2).intersect(&self.clip);
-        if r.is_empty() || self.px.is_null() {
+        if r.is_empty() || !self.ready() {
             return;
         }
-        unsafe { GdiFlush() };
+        #[cfg(target_os = "windows")]
+        unsafe {
+            GdiFlush()
+        };
         let rad = radius as f32;
         for y in r.y..r.bottom() {
             let dy = y as f32 + 0.5 - cy as f32;
@@ -320,14 +384,17 @@ impl Canvas {
 
     pub fn text(&mut self, s: &str, r: R, font: Font, c: u32, fmt: u32) {
         let r = self.z(r);
-        if s.is_empty() || !self.visible(&r) || self.px.is_null() {
+        if s.is_empty() || !self.visible(&r) || !self.ready() {
             return;
         }
         let v = r.intersect(&self.clip);
         if v.is_empty() {
             return;
         }
-        unsafe { GdiFlush() };
+        #[cfg(target_os = "windows")]
+        unsafe {
+            GdiFlush()
+        };
         // Rendered labels are cached by their text, style, box and the exact
         // background under them, so an unchanged label costs one copy.
         let mut h = Hash::new();
@@ -356,7 +423,9 @@ impl Canvas {
         if hit {
             return;
         }
+        #[cfg(target_os = "windows")]
         let cl = self.clip;
+        #[cfg(target_os = "windows")]
         crate::text::draw(
             self.dc as *mut _,
             (r.x, r.y - self.oy, r.w, r.h),
@@ -367,7 +436,16 @@ impl Canvas {
             fmt | DT_SINGLELINE,
             self.zoom == 1,
         );
-        unsafe { GdiFlush() };
+        #[cfg(target_os = "windows")]
+        unsafe {
+            GdiFlush()
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let rect = R::new(r.x, r.y - self.oy, r.w, r.h);
+            let clip = R::new(v.x, v.y - self.oy, v.w, v.h);
+            self.paint_text(rect, clip, s, font, c, fmt);
+        }
         let mut pix = Vec::with_capacity((v.w * v.h) as usize);
         for y in v.y..v.bottom() {
             pix.extend_from_slice(self.row_slice(y, v.x, v.w));
@@ -384,11 +462,28 @@ impl Canvas {
     }
 
     fn row_slice(&self, y: i32, x: i32, w: i32) -> &[u32] {
+        #[cfg(target_os = "windows")]
         unsafe { std::slice::from_raw_parts(self.px.add(((y - self.oy) * self.stride + x) as usize), w as usize) }
+        #[cfg(target_os = "linux")]
+        {
+            let offset = ((y - self.oy) * self.stride + x) as usize;
+            &self.pixels[offset..offset + w as usize]
+        }
     }
 
     fn row_slice_mut(&mut self, y: i32, x: i32, w: i32) -> &mut [u32] {
-        unsafe { std::slice::from_raw_parts_mut(self.px.add(((y - self.oy) * self.stride + x) as usize), w as usize) }
+        #[cfg(target_os = "windows")]
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.px.add(((y - self.oy) * self.stride + x) as usize),
+                w as usize,
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let offset = ((y - self.oy) * self.stride + x) as usize;
+            &mut self.pixels[offset..offset + w as usize]
+        }
     }
 
     pub fn measure(&self, s: &str, font: Font) -> i32 {
@@ -396,21 +491,64 @@ impl Canvas {
     }
 
     /// Copies the strip to `dst` at its window position.
+    #[cfg(target_os = "windows")]
     pub fn blit(&self, dst: HDC) {
         unsafe {
             BitBlt(dst, 0, self.oy, self.w, self.sh, self.dc, 0, 0, SRCCOPY);
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn paint_text(&mut self, rect: R, clip: R, text: &str, font: Font, color: u32, format: u32) {
+        use gtk::cairo::{Context, Format, ImageSurface};
+
+        let (width, height) = (self.stride, self.rows);
+        // SAFETY: pixels is exclusively borrowed, has width * height entries,
+        // and the Cairo surface and its context both drop before this returns.
+        let surface = unsafe {
+            ImageSurface::create_for_data_unsafe(
+                self.pixels.as_mut_ptr().cast(),
+                Format::Rgb24,
+                width,
+                height,
+                width * 4,
+            )
+        };
+        if let Ok(surface) = surface {
+            if let Ok(context) = Context::new(&surface) {
+                crate::text::draw(&context, rect, clip, text, font, color, format);
+                surface.flush();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn blit(&self, dst: &gtk::cairo::Context) -> Result<(), gtk::cairo::Error> {
+        use gtk::cairo::{Format, ImageSurface};
+
+        let mut data = Vec::with_capacity((self.w * self.sh * 4) as usize);
+        for y in 0..self.sh {
+            data.extend(self.row(y).iter().flat_map(|pixel| pixel.to_ne_bytes()));
+        }
+        let surface =
+            ImageSurface::create_for_data(data, Format::Rgb24, self.w, self.sh, self.w * 4)?;
+        dst.set_source_surface(&surface, 0.0, f64::from(self.oy))?;
+        dst.paint()
+    }
+
     /// Row `y` (strip-relative) as BGRA pixels, for image export.
     pub fn row(&self, y: i32) -> &[u32] {
+        #[cfg(target_os = "windows")]
         unsafe {
             GdiFlush();
             std::slice::from_raw_parts(self.px.add((y * self.stride) as usize), self.w as usize)
         }
+        #[cfg(target_os = "linux")]
+        self.row_slice(y + self.oy, 0, self.w)
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
@@ -423,10 +561,23 @@ impl Drop for Canvas {
     }
 }
 
+#[cfg(target_os = "windows")]
 pub const LEFT: u32 = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
+#[cfg(target_os = "windows")]
 pub const RIGHT: u32 = DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS;
+#[cfg(target_os = "windows")]
 pub const CENTER: u32 = DT_CENTER | DT_VCENTER;
+#[cfg(target_os = "windows")]
 pub const PATH: u32 = DT_LEFT | DT_VCENTER | DT_PATH_ELLIPSIS;
+
+#[cfg(target_os = "linux")]
+pub const LEFT: u32 = 0;
+#[cfg(target_os = "linux")]
+pub const RIGHT: u32 = 1;
+#[cfg(target_os = "linux")]
+pub const CENTER: u32 = 2;
+#[cfg(target_os = "linux")]
+pub const PATH: u32 = 3;
 
 /// A DirectWrite font for canvas text.
 pub fn font(px: f32, weight: i32, face: &str) -> Font {
@@ -434,6 +585,7 @@ pub fn font(px: f32, weight: i32, face: &str) -> Font {
 }
 
 /// A GDI font, only for the native edit boxes.
+#[cfg(target_os = "windows")]
 pub fn gdi_font(px: f32, weight: i32, face: &str) -> HFONT {
     let f: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
     unsafe {
@@ -470,9 +622,11 @@ pub struct Fonts {
     pub icon: Font,
     pub icon_sm: Font,
     /// For the native edit boxes.
+    #[cfg(target_os = "windows")]
     pub edit: HFONT,
 }
 
+#[cfg(target_os = "windows")]
 pub const UI_FACE: &str = "Segoe UI";
 
 /// Windows 11's UI font comes in optical sizes: a Small cut for captions, Text
@@ -485,6 +639,7 @@ pub struct Faces {
     pub icons: &'static str,
 }
 
+#[cfg(target_os = "windows")]
 pub fn faces() -> &'static Faces {
     static F: std::sync::OnceLock<Faces> = std::sync::OnceLock::new();
     F.get_or_init(|| Faces {
@@ -493,6 +648,17 @@ pub fn faces() -> &'static Faces {
         display: "Segoe UI Variable Display",
         icons: if crate::text::has_family("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" },
     })
+}
+
+#[cfg(target_os = "linux")]
+pub fn faces() -> &'static Faces {
+    static FACES: Faces = Faces {
+        small: "sans-serif",
+        text: "sans-serif",
+        display: "sans-serif",
+        icons: "sans-serif",
+    };
+    &FACES
 }
 
 impl Fonts {
@@ -510,11 +676,13 @@ impl Fonts {
             num: font(28.0 * s, 600, f.display),
             icon: font(15.0 * s, 400, f.icons),
             icon_sm: font(12.0 * s, 400, f.icons),
+            #[cfg(target_os = "windows")]
             edit: gdi_font(14.0 * s, 400, if crate::text::has_family(f.text) { f.text } else { UI_FACE }),
         }
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {

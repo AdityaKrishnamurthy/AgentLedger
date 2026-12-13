@@ -1,14 +1,11 @@
 // A GUI app: no console window unless started with --json.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-#[cfg(target_os = "windows")]
 mod canvas;
 mod cli;
 mod derive;
-#[cfg(target_os = "windows")]
 mod export;
 mod fmt;
-#[cfg(target_os = "windows")]
 mod icon;
 mod model;
 mod pricing;
@@ -18,11 +15,12 @@ mod setup;
 mod store;
 #[cfg(target_os = "windows")]
 mod text;
-#[cfg(target_os = "windows")]
+#[cfg(target_os = "linux")]
+#[path = "text_linux.rs"]
+mod text;
 mod theme;
 mod time;
 mod trash;
-#[cfg(target_os = "windows")]
 mod ui;
 
 fn main() {
@@ -39,9 +37,6 @@ fn main() {
     {
         cli::run(&args);
     } else {
-        #[cfg(target_os = "windows")]
         ui::run();
-        #[cfg(target_os = "linux")]
-        cli::run(&args);
     }
 }
