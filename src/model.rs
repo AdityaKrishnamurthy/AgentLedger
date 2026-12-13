@@ -160,6 +160,15 @@ impl Session {
 
 /// Collapses the many spellings of one folder (`c:/x/`, `C:\x`) into one.
 pub fn norm_folder(p: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if p.trim().starts_with('/') {
+        let path = p.trim().trim_end_matches('/');
+        return if path.is_empty() {
+            "/".into()
+        } else {
+            path.into()
+        };
+    }
     let mut s = p.trim().replace('/', "\\");
     if let Some(rest) = s.strip_prefix("\\\\?\\") {
         s = rest.to_string();
@@ -179,10 +188,18 @@ pub fn norm_folder(p: &str) -> String {
 }
 
 pub fn folder_key(p: &str) -> String {
+    #[cfg(target_os = "linux")]
+    if p.starts_with('/') {
+        return p.into();
+    }
     p.to_lowercase()
 }
 
 pub fn folder_name(p: &str) -> &str {
+    #[cfg(target_os = "linux")]
+    if p.starts_with('/') {
+        return p.rsplit('/').find(|s| !s.is_empty()).unwrap_or(p);
+    }
     p.rsplit('\\').find(|s| !s.is_empty()).unwrap_or(p)
 }
 

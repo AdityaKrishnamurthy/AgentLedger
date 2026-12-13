@@ -21,7 +21,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,19 @@ pub fn home() -> PathBuf {
 #[cfg(target_os = "linux")]
 pub fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(target_os = "linux")]
+fn agent_home(variable: &str, fallback: PathBuf) -> PathBuf {
+    std::env::var_os(variable)
+        .filter(|value| !value.is_empty())
+        .map_or(fallback, PathBuf::from)
+}
+
+fn gemini_dir(home: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    let home = agent_home("GEMINI_CLI_HOME", home.to_path_buf());
+    home.join(".gemini")
 }
 
 pub fn stamp_of(files: &[PathBuf]) -> Stamp {
@@ -148,15 +161,17 @@ fn lines_of(mut r: impl BufRead, mut f: impl FnMut(&str)) {
 
 /// A tiny scoped thread pool: runs `f` over `items` on up to 8 threads and
 /// returns results in input order.
-pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn par_map<T: Sync, R: Send + Sync>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .min(8)
-        .min(items.len())
-        .max(1);
+        .min(items.len());
     let next = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    let slots: Vec<OnceLock<R>> = items.iter().map(|_| OnceLock::new()).collect();
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| loop {
@@ -164,15 +179,11 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
                 if i >= items.len() {
                     break;
                 }
-                let r = f(&items[i]);
-                *slots[i].lock().unwrap() = Some(r);
+                slots[i].get_or_init(|| f(&items[i]));
             });
         }
     });
-    slots
-        .into_iter()
-        .map(|m| m.into_inner().unwrap().expect("every job ran"))
-        .collect()
+    slots.into_iter().filter_map(OnceLock::into_inner).collect()
 }
 
 #[derive(Deserialize)]
@@ -201,7 +212,10 @@ struct CacheEntryOut<'a> {
     session: Option<&'a Session>,
 }
 
+#[cfg(target_os = "windows")]
 const CACHE_VERSION: u32 = 2;
+#[cfg(target_os = "linux")]
+const CACHE_VERSION: u32 = 3;
 
 pub fn scan_all() -> ScanResult {
     let started = Instant::now();
@@ -290,7 +304,10 @@ pub fn scan_all() -> ScanResult {
     sessions.sort_by(|a, b| b.updated.cmp(&a.updated));
     let found: BTreeSet<Provider> = sessions.iter().map(|s| s.provider).collect();
     if found.is_empty() {
+        #[cfg(target_os = "windows")]
         notes.push("No agent history found in this Windows profile.".to_string());
+        #[cfg(target_os = "linux")]
+        notes.push("No agent history found for this user.".to_string());
     }
 
     ScanResult {

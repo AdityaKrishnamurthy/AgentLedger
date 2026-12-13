@@ -69,7 +69,11 @@ fn root(parent: &HashMap<&str, &str>, id: &str) -> String {
 }
 
 pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
-    let db = home.join(".local").join("share").join("opencode").join("opencode.db");
+    #[cfg(target_os = "windows")]
+    let data = home.join(".local").join("share");
+    #[cfg(target_os = "linux")]
+    let data = crate::store::xdg_home("XDG_DATA_HOME", home, ".local/share");
+    let db = data.join("opencode").join("opencode.db");
     if !db.exists() {
         return Ok(Vec::new());
     }
@@ -107,14 +111,18 @@ pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
             .map_err(|e| e.to_string())?;
         let mut q = st.query([]).map_err(|e| e.to_string())?;
         while let Ok(Some(r)) = q.next() {
-            let (Ok(sid), Ok(t), Ok(data)) =
-                (r.get::<_, String>(0), r.get::<_, i64>(1), r.get_ref(2).and_then(|v| v.as_str().map_err(Into::into)))
-            else {
+            let (Ok(sid), Ok(t), Ok(data)) = (
+                r.get::<_, String>(0),
+                r.get::<_, i64>(1),
+                r.get_ref(2).and_then(|v| v.as_str().map_err(Into::into)),
+            ) else {
                 continue;
             };
             let root = root_of(&sid);
             *bytes.entry(root.clone()).or_default() += data.len() as u64;
-            let Ok(m) = serde_json::from_str::<Msg>(data) else { continue };
+            let Ok(m) = serde_json::from_str::<Msg>(data) else {
+                continue;
+            };
             match m.role.as_deref() {
                 Some("user") => *messages.entry(root).or_default() += 1,
                 Some("assistant") => {
@@ -143,7 +151,9 @@ pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
             }
         }
     }
-    if let Ok(mut st) = c.prepare("SELECT session_id, SUM(LENGTH(data)) FROM part GROUP BY session_id") {
+    if let Ok(mut st) =
+        c.prepare("SELECT session_id, SUM(LENGTH(data)) FROM part GROUP BY session_id")
+    {
         if let Ok(mut q) = st.query([]) {
             while let Ok(Some(r)) = q.next() {
                 if let (Ok(sid), Ok(n)) = (r.get::<_, String>(0), r.get::<_, i64>(1)) {
