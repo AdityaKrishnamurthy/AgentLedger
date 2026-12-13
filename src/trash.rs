@@ -20,10 +20,12 @@ pub fn recycle(paths: &[PathBuf]) -> Result<(), String> {
         return Ok(());
     }
     from.push(0);
-    let mut op = SHFILEOPSTRUCTW::default();
-    op.wFunc = FO_DELETE as _;
-    op.pFrom = from.as_ptr();
-    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as _;
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE as _,
+        pFrom: from.as_ptr(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as _,
+        ..Default::default()
+    };
     // SAFETY: op points to live storage and pFrom is a double-NUL-terminated list.
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 {
