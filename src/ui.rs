@@ -453,6 +453,29 @@ fn private_bytes() -> u64 {
 
 #[cfg(target_os = "linux")]
 fn private_bytes() -> u64 {
+    // Private pages only, like Windows PrivateUsage: VmRSS also counts every
+    // shared GTK/Pango library page this process touches, inflating the number.
+    let private = std::fs::read_to_string("/proc/self/smaps_rollup").ok().and_then(|rollup| {
+        let mut total = 0u64;
+        let mut seen = false;
+        for line in rollup.lines() {
+            let value = match line
+                .strip_prefix("Private_Clean:")
+                .or_else(|| line.strip_prefix("Private_Dirty:"))
+            {
+                Some(v) => v,
+                None => continue,
+            };
+            if let Ok(kb) = value.split_whitespace().next().unwrap_or("0").parse::<u64>() {
+                total = total.saturating_add(kb);
+                seen = true;
+            }
+        }
+        seen.then_some(total)
+    });
+    if let Some(kb) = private {
+        return kb.saturating_mul(1024);
+    }
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
