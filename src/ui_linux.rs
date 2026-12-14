@@ -63,6 +63,15 @@ impl App {
         }
     }
 
+    /// Hand freed heap pages back to the OS. A scan parses gigabytes of agent
+    /// logs; glibc otherwise keeps those arenas resident indefinitely.
+    fn trim_heap() {
+        // SAFETY: `malloc_trim` with pad 0 has no preconditions beyond a live heap.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+
     pub(super) fn start_scan(&mut self) {
         if self.scanning {
             return;
@@ -82,6 +91,7 @@ impl App {
             match receiver.try_recv() {
                 Ok(result) => {
                     with_app(|app| app.apply_scan(result));
+                    App::trim_heap();
                     ControlFlow::Break
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => ControlFlow::Continue,
@@ -341,6 +351,7 @@ fn run_deferred(window: &gtk::Window, deferred: Deferred) {
                 return;
             };
             let result = export::save(&path, &card, Some(&window.display()));
+            App::trim_heap();
             with_app(|app| match result {
                 Ok(()) => app.show_toast("Saved the image and copied it to the clipboard"),
                 Err(error) => app.show_toast(&format!("Couldn't export the image: {error}")),
@@ -436,6 +447,12 @@ fn connect_input(window: &gtk::Window, area: &gtk::DrawingArea) {
 }
 
 pub fn run() {
+    // One heap arena: the scan pool's threads otherwise each keep a glibc arena
+    // of freed blocks resident, and `malloc_trim` cannot reclaim them.
+    // SAFETY: `mallopt` takes plain ints; value 1 is a valid arena limit.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+    }
     const APP_ID: &str = "io.github.AdityaKrishnamurthy.AgentLedger";
     glib::set_prgname(Some(APP_ID));
     if let Err(error) = gtk::init() {

@@ -108,6 +108,10 @@ pub struct Canvas {
     px: *mut u32,
     #[cfg(target_os = "linux")]
     pixels: Vec<u32>,
+    /// Cached Cairo context over `pixels` for text, keyed by (ptr, stride, rows);
+    /// creating a surface per label churns the allocator.
+    #[cfg(target_os = "linux")]
+    text_ctx: Option<(usize, i32, i32, gtk::cairo::Context)>,
     stride: i32,
     rows: i32,
     /// Logical width being drawn (the window width).
@@ -148,6 +152,7 @@ impl Canvas {
     pub fn new() -> Self {
         Self {
             pixels: Vec::new(),
+            text_ctx: None,
             stride: 0,
             rows: 0,
             w: 0,
@@ -162,6 +167,8 @@ impl Canvas {
     pub fn ensure(&mut self, w: i32, h: i32) {
         self.w = w;
         if w > self.stride || h > self.rows {
+            // The cached Cairo surface wraps `pixels`; drop it before any realloc.
+            self.text_ctx = None;
             self.stride = w;
             self.rows = h;
             self.pixels.resize(w as usize * h as usize, 0);
@@ -454,7 +461,8 @@ impl Canvas {
             let mut tc = tc.borrow_mut();
             tc.pixels += pix.len();
             if tc.pixels > TEXT_CACHE_PIXELS {
-                tc.map.clear();
+                // Replace, don't clear: `clear` keeps the freed buckets resident.
+                tc.map = std::collections::HashMap::new();
                 tc.pixels = pix.len();
             }
             tc.map.insert(key, pix);
@@ -502,23 +510,31 @@ impl Canvas {
     fn paint_text(&mut self, rect: R, clip: R, text: &str, font: Font, color: u32, format: u32) {
         use gtk::cairo::{Context, Format, ImageSurface};
 
-        let (width, height) = (self.stride, self.rows);
-        // SAFETY: pixels is exclusively borrowed, has width * height entries,
-        // and the Cairo surface and its context both drop before this returns.
-        let surface = unsafe {
-            ImageSurface::create_for_data_unsafe(
-                self.pixels.as_mut_ptr().cast(),
-                Format::Rgb24,
-                width,
-                height,
-                width * 4,
-            )
-        };
-        if let Ok(surface) = surface {
-            if let Ok(context) = Context::new(&surface) {
-                crate::text::draw(&context, rect, clip, text, font, color, format);
-                surface.flush();
+        let key = (self.pixels.as_ptr() as usize, self.stride, self.rows);
+        let fresh = matches!(&self.text_ctx, Some((p, s, r, _)) if (*p, *s, *r) == key);
+        if !fresh {
+            self.text_ctx = None;
+            // SAFETY: pixels is exclusively borrowed and holds stride * rows
+            // entries; the cached surface only wraps that memory, is dropped
+            // in `ensure` before any realloc, and is released with the canvas.
+            let surface = unsafe {
+                ImageSurface::create_for_data_unsafe(
+                    self.pixels.as_mut_ptr().cast(),
+                    Format::Rgb24,
+                    self.stride,
+                    self.rows,
+                    self.stride * 4,
+                )
+            };
+            if let Ok(surface) = surface {
+                if let Ok(context) = Context::new(&surface) {
+                    self.text_ctx = Some((key.0, key.1, key.2, context));
+                }
             }
+        }
+        if let Some((_, _, _, context)) = &self.text_ctx {
+            crate::text::draw(context, rect, clip, text, font, color, format);
+            context.target().flush();
         }
     }
 
@@ -526,14 +542,29 @@ impl Canvas {
     pub fn blit(&self, dst: &gtk::cairo::Context) -> Result<(), gtk::cairo::Error> {
         use gtk::cairo::{Format, ImageSurface};
 
-        let mut data = Vec::with_capacity((self.w * self.sh * 4) as usize);
-        for y in 0..self.sh {
-            data.extend(self.row(y).iter().flat_map(|pixel| pixel.to_ne_bytes()));
+        if self.w <= 0 || self.sh <= 0 || self.pixels.len() < (self.stride * self.sh) as usize {
+            return Ok(());
         }
-        let surface =
-            ImageSurface::create_for_data(data, Format::Rgb24, self.w, self.sh, self.w * 4)?;
-        dst.set_source_surface(&surface, 0.0, f64::from(self.oy))?;
-        dst.paint()
+        // SAFETY: the buffer outlives the surface (dropped before return),
+        // the surface is only read by `paint`, and `&self` prevents mutation
+        // while it exists. Zero copy: no per-strip allocation per frame.
+        let surface = unsafe {
+            ImageSurface::create_for_data_unsafe(
+                self.pixels.as_ptr().cast::<u8>().cast_mut(),
+                Format::Rgb24,
+                self.w,
+                self.sh,
+                self.stride * 4,
+            )?
+        };
+        dst.save()?;
+        dst.rectangle(0.0, f64::from(self.oy), f64::from(self.w), f64::from(self.sh));
+        dst.clip();
+        let painted = dst
+            .set_source_surface(&surface, 0.0, f64::from(self.oy))
+            .and_then(|()| dst.paint());
+        dst.restore()?;
+        painted
     }
 
     /// Row `y` (strip-relative) as BGRA pixels, for image export.

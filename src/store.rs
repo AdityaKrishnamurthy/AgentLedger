@@ -64,10 +64,14 @@ pub fn write_json<T: Serialize>(name: &str, value: &T) {
     let mut w = std::io::BufWriter::new(file);
     if serde_json::to_writer(&mut w, value).is_ok() && std::io::Write::flush(&mut w).is_ok() {
         drop(w);
-        let _ = fs::rename(&tmp, d.join(name));
+        if let Err(error) = fs::rename(&tmp, d.join(name)) {
+            eprintln!("Couldn't save {name}: {error}");
+        }
     } else {
         drop(w);
-        let _ = fs::remove_file(&tmp);
+        if let Err(error) = fs::remove_file(&tmp) {
+            eprintln!("Couldn't remove temp file {}: {error}", tmp.display());
+        }
     }
 }
 
