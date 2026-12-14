@@ -237,7 +237,7 @@ mod tests {
         assert_eq!(s.messages, 13);
         assert!(!s.tracks_tokens);
         assert!(s.bytes > 0);
-        assert_eq!(s.folder, "/tmp/demo-proj");
+        assert_eq!(s.folder, crate::model::norm_folder("/tmp/demo-proj"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
