@@ -44,6 +44,8 @@ const WM_SCAN_DONE: u32 = WM_APP + 1;
 const TIMER_TOAST: usize = 1;
 #[cfg(target_os = "windows")]
 const TIMER_SCROLL: usize = 2;
+#[cfg(target_os = "windows")]
+const TIMER_UPDATE: usize = 3;
 /// Time constant of the scroll easing: about 95% of the way in 3x this.
 const SCROLL_TAU_MS: f32 = 55.0;
 const ID_SEARCH: usize = 101;
@@ -244,6 +246,8 @@ enum Hit {
     ExportAgent(Provider),
     ExportSave,
     ExportCancel,
+    UpdateInstall,
+    UpdateCancel,
     /// Swallows clicks (menu body, selection bar background, read-only rows).
     Block,
 }
@@ -262,6 +266,7 @@ enum MenuAction {
     Theme(theme::Base),
     Accent(Option<u32>),
     CustomAccent,
+    CheckUpdate,
     #[cfg(target_os = "windows")]
     Elevate,
 }
@@ -369,6 +374,7 @@ struct App {
     tip_rects: Vec<R>,
     export: ExportOpts,
     export_open: bool,
+    update: crate::update::UpdateHandle,
     /// The whole frame is assembled here and shown in one copy, so a scroll
     /// never shows half of one frame and half of the next. A device bitmap:
     /// it lives with the display driver, not in this process's memory.
@@ -539,6 +545,7 @@ impl App {
             tip_rects: Vec::new(),
             export: settings.map(|s| s.export.clone()).unwrap_or_default(),
             export_open: false,
+            update: crate::update::UpdateHandle::new(),
             #[cfg(target_os = "windows")]
             back: None,
             #[cfg(target_os = "windows")]
@@ -589,7 +596,17 @@ impl App {
                 h.push(v);
             }
         }
-        self.menu.is_none() && !self.export_open && v.contains(self.mouse.0, self.mouse.1)
+        self.menu.is_none() && !self.export_open && !self.update_modal_open() && v.contains(self.mouse.0, self.mouse.1)
+    }
+
+    fn update_modal_open(&self) -> bool {
+        matches!(
+            self.update.status(),
+            crate::update::UpdateStatus::Available(_)
+                | crate::update::UpdateStatus::Downloading { .. }
+                | crate::update::UpdateStatus::Error(_)
+                | crate::update::UpdateStatus::Restarting
+        )
     }
 
     fn save_settings(&self) {
@@ -663,6 +680,15 @@ impl App {
             },
             action: MenuAction::CustomAccent,
             enabled: true,
+            danger: false,
+        });
+        items.push(MenuItem {
+            label: format!("     Check for updates (v{})", env!("CARGO_PKG_VERSION")),
+            action: MenuAction::CheckUpdate,
+            enabled: !matches!(
+                self.update.status(),
+                crate::update::UpdateStatus::Checking | crate::update::UpdateStatus::Downloading { .. }
+            ),
             danger: false,
         });
         #[cfg(target_os = "windows")]
@@ -815,7 +841,7 @@ impl App {
         if self.dirty {
             self.recompute();
         }
-        let hide = self.export_open || self.menu.as_ref().is_some_and(|m| m.anchor.x < self.side_w());
+        let hide = self.export_open || self.update_modal_open() || self.menu.as_ref().is_some_and(|m| m.anchor.x < self.side_w());
         if hide != self.search_hidden {
             self.search_hidden = hide;
             let custom = self.range == RangeKind::Custom;
@@ -1822,10 +1848,12 @@ impl App {
 
         if self.export_open {
             self.export_dialog(c, f);
+        } else if self.update_modal_open() {
+            self.update_dialog(c, f);
         }
 
         // Tooltip for whatever the mouse rests on.
-        if self.menu.is_none() && !self.export_open {
+        if self.menu.is_none() && !self.export_open && !self.update_modal_open() {
             if let Some((_, tip)) = f.tips.iter().rev().find(|(r, _)| r.contains(self.mouse.0, self.mouse.1)) {
                 let lines: Vec<&str> = tip.lines().collect();
                 let lw = lines.iter().map(|l| c.measure(l, fo.small)).max().unwrap_or(0);
@@ -2001,6 +2029,7 @@ impl App {
                             self.apply_theme();
                         }
                         MenuAction::CustomAccent => return Deferred::CustomAccent,
+                        MenuAction::CheckUpdate => self.begin_update_check(),
                         #[cfg(target_os = "windows")]
                         MenuAction::Elevate => return Deferred::Elevate,
                     }
@@ -2100,6 +2129,17 @@ impl App {
                 self.save_settings();
                 self.invalidate();
                 return Deferred::Export;
+            }
+            Hit::UpdateInstall => {
+                if let crate::update::UpdateStatus::Available(info) = self.update.status() {
+                    self.update.start_install(info);
+                    self.start_update_poll();
+                    self.invalidate();
+                }
+            }
+            Hit::UpdateCancel => {
+                self.update.dismiss();
+                self.invalidate();
             }
             Hit::ThemeToggle => {
                 self.theme = if self.theme.is_dark() { theme::Base::Light } else { self.last_dark };
@@ -2328,6 +2368,143 @@ impl App {
         self.hot_rects.borrow_mut().extend([save, cancel]);
         let hint = if none { "Pick at least one agent" } else { "Enter to save · Esc to cancel" };
         c.text(hint, R::new(x, by, cancel.x - x - self.p(8), bh), fo.tiny, th().faint, LEFT);
+    }
+
+    fn begin_update_check(&mut self) {
+        self.show_toast("Checking for updates…");
+        self.update.start_check();
+        self.start_update_poll();
+    }
+
+    fn start_update_poll(&self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            SetTimer(self.hwnd, TIMER_UPDATE, 80, None);
+        }
+        #[cfg(target_os = "linux")]
+        self.start_update_timer();
+    }
+
+    pub(crate) fn poll_update(&mut self) -> bool {
+        use crate::update::UpdateStatus;
+        match self.update.status() {
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. } => {
+                self.invalidate();
+                true
+            }
+            UpdateStatus::UpToDate(v) => {
+                self.update.dismiss();
+                self.show_toast(&format!("You're on the latest version (v{v})"));
+                false
+            }
+            UpdateStatus::Available(_) | UpdateStatus::Error(_) => {
+                self.invalidate();
+                false
+            }
+            UpdateStatus::Restarting => {
+                #[cfg(target_os = "windows")]
+                unsafe {
+                    KillTimer(self.hwnd, TIMER_UPDATE);
+                    PostQuitMessage(0);
+                }
+                #[cfg(target_os = "linux")]
+                self.quit_app();
+                false
+            }
+            UpdateStatus::Idle => false,
+        }
+    }
+
+    fn update_dialog(&self, c: &mut Canvas, f: &mut Frame) {
+        use crate::update::UpdateStatus;
+        let fo = &self.fonts;
+        let (w, h) = self.client;
+        let full = R::new(0, 0, w, h);
+        c.fill(full, alpha(th().shadow, 150));
+        f.hit(full, &full, Hit::Block);
+
+        let mw = self.p(440).min(w - self.p(40));
+        let mh = self.p(210);
+        let r = R::new((w - mw) / 2, (h - mh) / 2, mw, mh);
+        for i in (1..=6).rev() {
+            c.rrect(R::new(r.x - i, r.y - i + 8, r.w + 2 * i, r.h + 2 * i), self.p(16) as f32, alpha(th().shadow, 22));
+        }
+        c.panel(r, self.p(14) as f32, th().raised, th().raised_line);
+
+        let x = r.x + self.p(24);
+        let cw = r.w - self.p(48);
+        let mut y = r.y + self.p(22);
+        let status = self.update.status();
+        let (heading, subtitle) = match &status {
+            UpdateStatus::Available(info) => (
+                format!("Update available: v{}", info.version),
+                format!("Current v{} · {} ({:.1} MB)", env!("CARGO_PKG_VERSION"), info.asset_name, info.asset_size as f64 / 1_048_576.0),
+            ),
+            UpdateStatus::Downloading { version, phase, .. } => (
+                format!("Updating to v{version}"),
+                (*phase).to_string(),
+            ),
+            UpdateStatus::Restarting => (
+                "Restarting…".to_string(),
+                "Launching the new version.".to_string(),
+            ),
+            UpdateStatus::Error(err) => (
+                "Update failed".to_string(),
+                err.clone(),
+            ),
+            _ => return,
+        };
+
+        c.text(&heading, R::new(x, y, cw, self.p(24)), fo.h1, th().text, LEFT);
+        y += self.p(26);
+        c.text(&subtitle, R::new(x, y, cw, self.p(20)), fo.small_md, th().dim, LEFT);
+        y += self.p(38);
+
+        if let UpdateStatus::Downloading { downloaded, total, .. } = &status {
+            let pct = if *total > 0 { (*downloaded as f64 / *total as f64).clamp(0.0, 1.0) } else { 0.0 };
+            let bar = R::new(x, y, cw, self.p(10));
+            c.panel(bar, self.p(5) as f32, th().field, th().line);
+            let fill_w = ((cw as f64) * pct).round() as i32;
+            if fill_w > 0 {
+                c.rrect(R::new(x, y, fill_w.max(self.p(10)).min(cw), self.p(10)), self.p(5) as f32, th().accent);
+            }
+            let stats = if *total > 0 {
+                format!("{:.0}% · {:.1} / {:.1} MB", pct * 100.0, *downloaded as f64 / 1_048_576.0, *total as f64 / 1_048_576.0)
+            } else {
+                format!("{:.1} MB downloaded", *downloaded as f64 / 1_048_576.0)
+            };
+            c.text(&stats, R::new(x, y + self.p(16), cw, self.p(18)), fo.small, th().dim, LEFT);
+        }
+
+        let bh = self.p(38);
+        let by = r.bottom() - self.p(20) - bh;
+        match &status {
+            UpdateStatus::Available(_) => {
+                let install = R::new(r.right() - self.p(24) - self.p(164), by, self.p(164), bh);
+                let cancel = R::new(install.x - self.p(100), by, self.p(90), bh);
+                let ih = install.contains(self.mouse.0, self.mouse.1);
+                c.panel(install, self.p(10) as f32, if ih { th().primary_hot } else { th().primary }, th().primary_line);
+                c.text("Download & install", install, fo.body_sb, th().text, CENTER);
+                if cancel.contains(self.mouse.0, self.mouse.1) {
+                    c.rrect(cancel, self.p(10) as f32, th().hover);
+                }
+                c.text("Later", cancel, fo.body_md, th().dim, CENTER);
+                f.hit(install, &full, Hit::UpdateInstall);
+                f.hit(cancel, &full, Hit::UpdateCancel);
+                self.hot_rects.borrow_mut().extend([install, cancel]);
+            }
+            UpdateStatus::Downloading { .. } | UpdateStatus::Error(_) => {
+                let cancel = R::new(r.right() - self.p(24) - self.p(100), by, self.p(100), bh);
+                if cancel.contains(self.mouse.0, self.mouse.1) {
+                    c.rrect(cancel, self.p(10) as f32, th().hover);
+                }
+                let lbl = if matches!(status, UpdateStatus::Error(_)) { "Close" } else { "Cancel" };
+                c.text(lbl, cancel, fo.body_md, th().dim, CENTER);
+                f.hit(cancel, &full, Hit::UpdateCancel);
+                self.hot_rects.borrow_mut().push(cancel);
+            }
+            _ => {}
+        }
     }
 
     #[allow(clippy::too_many_arguments, reason = "The checkbox row draws into the canvas and registers its hit target.")]
@@ -2698,6 +2875,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     a.toast = None;
                     a.invalidate();
                 });
+            }
+            if wp == TIMER_UPDATE {
+                let keep = with_app(|a| a.poll_update()).unwrap_or(false);
+                if !keep {
+                    KillTimer(hwnd, TIMER_UPDATE);
+                }
             }
             0
         }

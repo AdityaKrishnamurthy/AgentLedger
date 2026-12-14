@@ -43,7 +43,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting of Linux modules
-        run: rustfmt --edition 2021 --check src/text_linux.rs src/ui_linux.rs src/scan/freebuff.rs src/scan/opencode.rs
+        run: rustfmt --edition 2021 --check src/text_linux.rs src/ui_linux.rs src/scan/freebuff.rs src/scan/opencode.rs src/update.rs
 
       - name: Validate desktop entry
         run: desktop-file-validate scripts/linux/*.desktop

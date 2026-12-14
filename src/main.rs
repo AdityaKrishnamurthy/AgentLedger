@@ -22,8 +22,16 @@ mod theme;
 mod time;
 mod trash;
 mod ui;
+mod update;
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    if let Ok(exe) = std::env::current_exe() {
+        let old = exe.with_extension("exe.old");
+        if old.exists() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
     let args: Vec<String> = std::env::args().collect();
     #[cfg(target_os = "windows")]
     if args.iter().any(|a| a == "--uninstall") {

@@ -124,6 +124,24 @@ impl App {
             }));
     }
 
+    pub(super) fn start_update_timer(&self) {
+        glib::timeout_add_local(Duration::from_millis(80), || {
+            with_app(|app| {
+                if app.poll_update() {
+                    ControlFlow::Continue
+                } else {
+                    ControlFlow::Break
+                }
+            })
+            .unwrap_or(ControlFlow::Break)
+        });
+    }
+
+    pub(super) fn quit_app(&self) {
+        self.platform.window.close();
+        gtk::main_quit();
+    }
+
     pub(super) fn open_folder(&mut self, path: &str) {
         let uri = gio::File::for_path(path).uri();
         if let Err(error) = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
