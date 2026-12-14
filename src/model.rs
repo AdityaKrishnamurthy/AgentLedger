@@ -9,19 +9,21 @@ pub enum Provider {
     ClaudeCode,
     Codex,
     OpenCode,
+    Freebuff,
     Antigravity,
     AntigravityCli,
     GeminiCli,
 }
 
 /// How many providers there are; per-provider arrays use this length.
-pub const PROVIDERS: usize = 6;
+pub const PROVIDERS: usize = 7;
 
 impl Provider {
     pub const ALL: [Provider; PROVIDERS] = [
         Provider::ClaudeCode,
         Provider::Codex,
         Provider::OpenCode,
+        Provider::Freebuff,
         Provider::Antigravity,
         Provider::AntigravityCli,
         Provider::GeminiCli,
@@ -32,6 +34,7 @@ impl Provider {
             Provider::ClaudeCode => "Claude Code",
             Provider::Codex => "Codex",
             Provider::OpenCode => "OpenCode",
+            Provider::Freebuff => "Freebuff",
             Provider::Antigravity => "Antigravity",
             Provider::AntigravityCli => "Antigravity CLI",
             Provider::GeminiCli => "Gemini CLI",
@@ -44,6 +47,7 @@ impl Provider {
             Provider::ClaudeCode => 0xFFE08A5E,
             Provider::Codex => 0xFF3FBF94,
             Provider::OpenCode => 0xFFD9B44A,
+            Provider::Freebuff => 0xFF7AD68C,
             Provider::Antigravity => 0xFFA987F0,
             Provider::AntigravityCli => 0xFF5E92F0,
             Provider::GeminiCli => 0xFF4CB8D6,

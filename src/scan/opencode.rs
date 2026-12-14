@@ -1,13 +1,22 @@
 //! OpenCode: one SQLite database, `~/.local/share/opencode/opencode.db`.
-//! Opened read-only. Deleting goes through `opencode session delete`, so
-//! OpenCode itself keeps its tables consistent.
+//! Supports both the legacy `session`/`message`/`part` schema and the newer
+//! `session_v2`/`session_message`/`session_part` schema. Opened read-only.
+//! Deleting goes through `opencode session delete`, so OpenCode itself keeps
+//! its tables consistent.
 
 use crate::model::{clean_title, norm_folder, Bucket, Provider, Session, Usage};
 use crate::time::local_day;
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ModelField {
+    Str(String),
+    Obj { id: Option<String> },
+}
 
 #[derive(Deserialize)]
 struct Msg {
@@ -16,7 +25,21 @@ struct Msg {
     cost: f64,
     tokens: Option<Tokens>,
     #[serde(rename = "modelID")]
-    model: Option<String>,
+    model_id: Option<String>,
+    model: Option<ModelField>,
+}
+
+impl Msg {
+    fn model_name(&self) -> Option<&str> {
+        if let Some(id) = self.model_id.as_deref().filter(|s| !s.is_empty()) {
+            return Some(id);
+        }
+        match self.model.as_ref()? {
+            ModelField::Str(s) if !s.is_empty() => Some(s.as_str()),
+            ModelField::Obj { id: Some(s) } if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -68,18 +91,67 @@ fn root(parent: &HashMap<&str, &str>, id: &str) -> String {
     cur
 }
 
-pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
-    #[cfg(target_os = "windows")]
-    let data = home.join(".local").join("share");
+fn has_table(c: &Connection, name: &str) -> bool {
+    c.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1",
+        [name],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn db_path(home: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
-    let data = crate::store::xdg_home("XDG_DATA_HOME", home, ".local/share");
-    let db = data.join("opencode").join("opencode.db");
+    {
+        let p = crate::store::xdg_home("XDG_DATA_HOME", home, ".local/share")
+            .join("opencode")
+            .join("opencode.db");
+        p.exists().then_some(p)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let primary = home
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("opencode.db");
+        if primary.exists() {
+            return Some(primary);
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let alt = PathBuf::from(local).join("opencode").join("opencode.db");
+            if alt.exists() {
+                return Some(alt);
+            }
+        }
+        None
+    }
+}
+
+pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
+    let Some(db) = db_path(home) else {
+        return Ok(Vec::new());
+    };
+    scan_db(&db)
+}
+
+pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
     if !db.exists() {
         return Ok(Vec::new());
     }
-    let c = open_ro(&db).map_err(|e| e.to_string())?;
+    let c = open_ro(db).map_err(|e| e.to_string())?;
+    let v2 = has_table(&c, "session_v2");
+    if !v2 && !has_table(&c, "session") {
+        return Ok(Vec::new());
+    }
+
+    let session_sql = if v2 {
+        "SELECT id, parent_id, directory, title, time_created, time_updated FROM session_v2"
+    } else {
+        "SELECT id, parent_id, directory, title, time_created, time_updated FROM session"
+    };
     let rows: Vec<Row> = c
-        .prepare("SELECT id, parent_id, directory, title, time_created, time_updated FROM session")
+        .prepare(session_sql)
         .and_then(|mut st| {
             st.query_map([], |r| {
                 Ok(Row {
@@ -107,9 +179,12 @@ pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
     let mut messages: HashMap<String, u32> = HashMap::new();
     let mut bytes: HashMap<String, u64> = HashMap::new();
     {
-        let mut st = c
-            .prepare("SELECT session_id, time_created, data FROM message")
-            .map_err(|e| e.to_string())?;
+        let msg_sql = if v2 {
+            "SELECT session_id, time_created, data, type FROM session_message"
+        } else {
+            "SELECT session_id, time_created, data, NULL FROM message"
+        };
+        let mut st = c.prepare(msg_sql).map_err(|e| e.to_string())?;
         let mut q = st.query([]).map_err(|e| e.to_string())?;
         while let Ok(Some(r)) = q.next() {
             let (Ok(sid), Ok(t), Ok(data)) = (
@@ -119,15 +194,17 @@ pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
             ) else {
                 continue;
             };
+            let row_type = r.get::<_, Option<String>>(3).ok().flatten();
             let root = root_of(&sid);
             *bytes.entry(root.clone()).or_default() += data.len() as u64;
             let Ok(m) = serde_json::from_str::<Msg>(data) else {
                 continue;
             };
-            match m.role.as_deref() {
+            let role = m.role.as_deref().or(row_type.as_deref());
+            match role {
                 Some("user") => *messages.entry(root).or_default() += 1,
                 Some("assistant") => {
-                    let Some(tk) = m.tokens else { continue };
+                    let Some(ref tk) = m.tokens else { continue };
                     let u = Usage {
                         input: tk.input,
                         output: tk.output + tk.reasoning,
@@ -139,7 +216,7 @@ pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
                     if u.is_zero() && m.cost == 0.0 {
                         continue;
                     }
-                    let model = m.model.unwrap_or_else(|| "unknown".to_string());
+                    let model = m.model_name().unwrap_or("unknown").to_string();
                     let e = buckets
                         .entry(root)
                         .or_default()
@@ -152,9 +229,12 @@ pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
             }
         }
     }
-    if let Ok(mut st) =
-        c.prepare("SELECT session_id, SUM(LENGTH(data)) FROM part GROUP BY session_id")
-    {
+    let part_sql = if v2 {
+        "SELECT session_id, SUM(LENGTH(data)) FROM session_part GROUP BY session_id"
+    } else {
+        "SELECT session_id, SUM(LENGTH(data)) FROM part GROUP BY session_id"
+    };
+    if let Ok(mut st) = c.prepare(part_sql) {
         if let Ok(mut q) = st.query([]) {
             while let Ok(Some(r)) = q.next() {
                 if let (Ok(sid), Ok(n)) = (r.get::<_, String>(0), r.get::<_, i64>(1)) {
@@ -201,4 +281,65 @@ pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_db;
+    use rusqlite::Connection;
+
+    #[test]
+    fn scans_v1_and_v2_schemas() {
+        let dir = std::env::temp_dir().join(format!("al-opencode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let v1 = dir.join("v1.db");
+        let c1 = Connection::open(&v1).unwrap();
+        c1.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE message (session_id TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE part (session_id TEXT, data TEXT);
+             INSERT INTO session VALUES ('s1', NULL, '/tmp/proj', 'Fix bug', 1792908364000, 1792909154000);
+             INSERT INTO session VALUES ('s2', 's1', '/tmp/proj', 'Subagent', 1792908400000, 1792908500000);
+             INSERT INTO message VALUES ('s1', 1792908365000, '{\"role\":\"user\"}');
+             INSERT INTO message VALUES ('s2', 1792908405000, '{\"role\":\"assistant\",\"cost\":0.25,\"modelID\":\"claude-sonnet-4\",\"tokens\":{\"input\":100,\"output\":50,\"reasoning\":10,\"cache\":{\"read\":20,\"write\":5}}}');
+             INSERT INTO part VALUES ('s1', 'hello');",
+        ).unwrap();
+        drop(c1);
+
+        let s1 = scan_db(&v1).unwrap();
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].messages, 1);
+        assert_eq!(s1[0].buckets.len(), 1);
+        assert_eq!(s1[0].buckets[0].model, "claude-sonnet-4");
+        assert_eq!(s1[0].buckets[0].usage.input, 100);
+        assert_eq!(s1[0].buckets[0].usage.output, 60);
+        assert_eq!(s1[0].buckets[0].reported_cost, Some(0.25));
+
+        let v2 = dir.join("v2.db");
+        let c2 = Connection::open(&v2).unwrap();
+        c2.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+             CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+             INSERT INTO session_v2 VALUES ('s1', NULL, '/tmp/proj2', '', 1792908364000, 1792909154000);
+             INSERT INTO session_v2 VALUES ('s2', 's1', '/tmp/proj2', 'Child', 1792908400000, 1792908500000);
+             INSERT INTO session_message VALUES ('m1', 's1', 'user', 1792908365000, '{}');
+             INSERT INTO session_message VALUES ('m2', 's2', 'assistant', 1792908405000, '{\"cost\":0,\"model\":{\"id\":\"deepseek-v4.1-flash-free\",\"providerID\":\"opencode\"},\"tokens\":{\"input\":200,\"output\":40,\"reasoning\":5,\"cache\":{\"read\":1000,\"write\":0}}}');
+             INSERT INTO session_part VALUES ('p1', 's1', 'world');",
+        ).unwrap();
+        drop(c2);
+
+        let s2 = scan_db(&v2).unwrap();
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].title, "Untitled session");
+        assert_eq!(s2[0].messages, 1);
+        assert_eq!(s2[0].buckets.len(), 1);
+        assert_eq!(s2[0].buckets[0].model, "deepseek-v4.1-flash-free");
+        assert_eq!(s2[0].buckets[0].usage.input, 200);
+        assert_eq!(s2[0].buckets[0].usage.output, 45);
+        assert_eq!(s2[0].buckets[0].usage.cache_read, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

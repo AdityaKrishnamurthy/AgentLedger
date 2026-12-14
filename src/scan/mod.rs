@@ -8,6 +8,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod freebuff;
 pub mod gemini;
 pub mod opencode;
 pub mod proto;
@@ -287,6 +288,7 @@ pub fn scan_all() -> ScanResult {
         Ok(v) => sessions.extend(v),
         Err(e) => notes.push(format!("OpenCode: {e}")),
     }
+    sessions.extend(freebuff::scan(&home));
     antigravity::scan(&home, &mut sessions, &mut notes);
     codex::apply_titles(&home, &mut sessions);
 
