@@ -1,6 +1,6 @@
 [package]
 name = "agent-ledger"
-version = "1.3.0"
+version = "1.3.1"
 edition = "2021"
 description = "A tiny Windows app that tallies sessions, tokens and API-price estimates for local AI coding agents"
 license = "MIT"
