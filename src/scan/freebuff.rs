@@ -209,9 +209,9 @@ mod tests {
 
     #[test]
     fn scans_freebuff_chat_directories() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = std::env::temp_dir().join(format!("al-freebuff-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let chat = dir
-            .path()
             .join("demo-proj")
             .join("chats")
             .join("2026-12-12T16-55-51.017Z");
@@ -228,7 +228,7 @@ mod tests {
         .unwrap();
 
         let mut sessions = Vec::new();
-        scan_projects_dir(dir.path(), &mut sessions);
+        scan_projects_dir(&dir, &mut sessions);
         assert_eq!(sessions.len(), 1);
         let s = &sessions[0];
         assert_eq!(s.provider, Provider::Freebuff);
@@ -238,5 +238,6 @@ mod tests {
         assert!(!s.tracks_tokens);
         assert!(s.bytes > 0);
         assert_eq!(s.folder, "/tmp/demo-proj");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

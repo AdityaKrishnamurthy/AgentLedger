@@ -290,9 +290,11 @@ mod tests {
 
     #[test]
     fn scans_v1_and_v2_schemas() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = std::env::temp_dir().join(format!("al-opencode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
 
-        let v1 = dir.path().join("v1.db");
+        let v1 = dir.join("v1.db");
         let c1 = Connection::open(&v1).unwrap();
         c1.execute_batch(
             "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
@@ -315,7 +317,7 @@ mod tests {
         assert_eq!(s1[0].buckets[0].usage.output, 60);
         assert_eq!(s1[0].buckets[0].reported_cost, Some(0.25));
 
-        let v2 = dir.path().join("v2.db");
+        let v2 = dir.join("v2.db");
         let c2 = Connection::open(&v2).unwrap();
         c2.execute_batch(
             "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
@@ -338,5 +340,6 @@ mod tests {
         assert_eq!(s2[0].buckets[0].usage.input, 200);
         assert_eq!(s2[0].buckets[0].usage.output, 45);
         assert_eq!(s2[0].buckets[0].usage.cache_read, 1000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
