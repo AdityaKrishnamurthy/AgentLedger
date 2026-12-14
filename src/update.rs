@@ -14,6 +14,23 @@ use std::sync::{Arc, Mutex};
 const RELEASES_API: &str =
     "https://api.github.com/repos/AdityaKrishnamurthy/AgentLedger/releases/latest";
 
+/// Best-effort removal of update staging files; failures are logged, not fatal.
+fn cleanup_dir(path: &Path) {
+    if let Err(error) = fs::remove_dir_all(path) {
+        eprintln!(
+            "Couldn't remove update staging dir {}: {error}",
+            path.display()
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cleanup_file(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        eprintln!("Couldn't remove {}: {error}", path.display());
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ReleaseInfo {
     pub version: String,
@@ -231,7 +248,7 @@ fn download_verify_install(
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let stage = std::env::temp_dir().join(format!("agent-ledger-update-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&stage);
+    cleanup_dir(&stage);
     fs::create_dir_all(&stage).map_err(|e| format!("Could not create temp dir: {e}"))?;
 
     let asset_path = stage.join(&info.asset_name);
@@ -244,7 +261,7 @@ fn download_verify_install(
         cancel,
     )?;
     if cancel.load(Ordering::Relaxed) {
-        let _ = fs::remove_dir_all(&stage);
+        cleanup_dir(&stage);
         return Err("Cancelled".to_string());
     }
 
@@ -430,7 +447,7 @@ fn install_and_restart(stage: &Path, archive: &Path, _info: &ReleaseInfo) -> Res
     fs::rename(&staged, &current)
         .map_err(|e| format!("Cannot replace {}: {e}", current.display()))?;
 
-    let _ = fs::remove_dir_all(stage);
+    cleanup_dir(stage);
     Command::new(&current)
         .spawn()
         .map_err(|e| format!("Updated, but failed to relaunch: {e}"))?;
@@ -475,13 +492,18 @@ fn install_and_restart(stage: &Path, asset: &Path, info: &ReleaseInfo) -> Result
     }
 
     let old = current.with_extension("exe.old");
-    let _ = fs::remove_file(&old);
+    cleanup_file(&old);
     fs::rename(&current, &old).map_err(|e| format!("Cannot stage current executable: {e}"))?;
     if let Err(e) = fs::copy(asset, &current) {
-        let _ = fs::rename(&old, &current);
+        if let Err(restore) = fs::rename(&old, &current) {
+            eprintln!(
+                "Couldn't restore previous executable {}: {restore}",
+                old.display()
+            );
+        }
         return Err(format!("Cannot install new executable: {e}"));
     }
-    let _ = fs::remove_dir_all(stage);
+    cleanup_dir(stage);
     Command::new(&current)
         .spawn()
         .map_err(|e| format!("Updated, but failed to relaunch: {e}"))?;
