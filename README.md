@@ -51,6 +51,7 @@ Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/rele
 | **Antigravity CLI** | `~/.gemini/antigravity-cli/conversations/*.db`, `~/.t3/userdata/providers/antigravity` | Yes | List price | Recycle Bin |
 | **Gemini CLI** | `~/.gemini/tmp/*/chats` | Yes | List price | Recycle Bin |
 | **OpenCode** | `~/.local/share/opencode/opencode.db` | Yes | Reported by OpenCode | `opencode session delete` |
+| **Freebuff** | `~/.config/manicode/projects/*/chats/*` | Sessions & disk only | — | Recycle Bin / Trash |
 
 - On Linux, the scanners also honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME` (the parent of `.gemini`), and `XDG_DATA_HOME` for OpenCode.
 - Agents with no sessions in the selected range are hidden from the sidebar.
