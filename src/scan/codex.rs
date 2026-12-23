@@ -12,21 +12,31 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-fn codex_dir(home: &Path) -> PathBuf {
-    let dir = home.join(".codex");
-    #[cfg(target_os = "linux")]
-    let dir = super::agent_home("CODEX_HOME", dir);
-    dir
+fn codex_dirs(home: &Path) -> Vec<PathBuf> {
+    let default = home.join(".codex");
+    let mut dirs = vec![default.clone()];
+    let configured = super::agent_home("CODEX_HOME", default);
+    if !dirs.contains(&configured) {
+        dirs.push(configured);
+    }
+    let wrappers = home.join(".t3/userdata/providers/codex");
+    if let Ok(entries) = std::fs::read_dir(wrappers) {
+        dirs.extend(entries.flatten().map(|entry| entry.path().join("shadow")));
+    }
+    dirs
 }
 
 pub fn jobs(home: &Path, out: &mut Vec<Job>) {
-    let codex = codex_dir(home);
     let mut files = Vec::new();
-    for dir in ["sessions", "archived_sessions"] {
-        walk(&codex.join(dir), ".jsonl", &mut files);
-        // Newer Codex builds compress finished rollouts.
-        walk(&codex.join(dir), ".jsonl.zst", &mut files);
+    for codex in codex_dirs(home) {
+        for dir in ["sessions", "archived_sessions"] {
+            walk(&codex.join(dir), ".jsonl", &mut files);
+            walk(&codex.join(dir), ".jsonl.zst", &mut files);
+        }
     }
+    // Configured homes may point at one of the default or T3 locations.
+    files.sort_unstable();
+    files.dedup();
     for f in files {
         let stamp = stamp_of(std::slice::from_ref(&f));
         out.push(Job {
@@ -36,6 +46,35 @@ pub fn jobs(home: &Path, out: &mut Vec<Job>) {
             kind: Kind::Codex,
         });
     }
+}
+
+pub fn deduplicate(sessions: &mut Vec<Session>) {
+    let mut unique: Vec<Session> = Vec::with_capacity(sessions.len());
+    let mut codex_ids: HashMap<String, usize> = HashMap::new();
+    for mut session in sessions.drain(..) {
+        if session.provider == Provider::Codex {
+            if let Some(&idx) = codex_ids.get(&session.id) {
+                let kept = &mut unique[idx];
+                let quality = |s: &Session| {
+                    let tokens = s.buckets.iter().map(|b| b.usage.total()).sum::<u64>();
+                    (tokens, s.updated, s.messages)
+                };
+                if quality(&session) > quality(kept) {
+                    std::mem::swap(kept, &mut session);
+                }
+                for path in session.paths {
+                    if !kept.paths.contains(&path) {
+                        kept.bytes += super::file_size(&path);
+                        kept.paths.push(path);
+                    }
+                }
+                continue;
+            }
+            codex_ids.insert(session.id.clone(), unique.len());
+        }
+        unique.push(session);
+    }
+    *sessions = unique;
 }
 
 #[derive(Deserialize)]
@@ -208,7 +247,7 @@ impl State {
                         if u.is_zero() {
                             return;
                         }
-                        let model = self.model.clone().unwrap_or_else(|| "gpt-5".to_string());
+                        let model = self.model.clone().unwrap_or_else(|| "unknown".to_string());
                         let day = local_day(ts.unwrap_or(self.updated));
                         self.buckets.entry((day, model)).or_default().add(&u);
                     }
@@ -230,7 +269,7 @@ pub fn client_name(originator: &str) -> String {
         "Codex app".into()
     } else if o.contains("exec") {
         "Codex exec".into()
-    } else if o.contains("cli") || o.is_empty() {
+    } else if o.contains("cli") || o == "codex-tui" || o.is_empty() {
         "Codex CLI".into()
     } else {
         originator.to_string()
@@ -293,13 +332,15 @@ pub fn apply_titles(home: &Path, sessions: &mut [Session]) {
         thread_name: Option<String>,
     }
     let mut names: HashMap<String, String> = HashMap::new();
-    for_each_line(&codex_dir(home).join("session_index.jsonl"), |l| {
-        if let Ok(e) = serde_json::from_str::<Entry>(l) {
-            if let Some(n) = e.thread_name.filter(|n| !n.trim().is_empty()) {
-                names.insert(e.id, n);
+    for dir in codex_dirs(home) {
+        for_each_line(&dir.join("session_index.jsonl"), |l| {
+            if let Ok(e) = serde_json::from_str::<Entry>(l) {
+                if let Some(n) = e.thread_name.filter(|n| !n.trim().is_empty()) {
+                    names.insert(e.id, n);
+                }
             }
-        }
-    });
+        });
+    }
     for s in sessions
         .iter_mut()
         .filter(|s| s.provider == Provider::Codex)
@@ -313,6 +354,35 @@ pub fn apply_titles(home: &Path, sessions: &mut [Session]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_shared_rollouts_once_and_keeps_the_more_complete_copy() {
+        let root = std::env::temp_dir().join(format!("ledger-codex-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut sessions = Vec::new();
+        for (name, input) in [("shared", 100), ("shadow", 300)] {
+            let key = root.join(format!("{name}.jsonl"));
+            let lines = [
+                serde_json::json!({"type":"session_meta","payload":{"id":"same","originator":"codex-tui"}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input}}}}),
+            ];
+            std::fs::write(&key, lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+            let job = Job { stamp: stamp_of(std::slice::from_ref(&key)), files: vec![key.clone()], key, kind: Kind::Codex };
+            sessions.push(parse(&job).unwrap());
+        }
+        deduplicate(&mut sessions);
+        for session in &sessions {
+            for path in &session.paths {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].client, "Codex CLI");
+        assert_eq!(sessions[0].paths.len(), 2);
+        assert_eq!(sessions[0].buckets[0].model, "unknown");
+        assert_eq!(sessions[0].buckets[0].usage.input, 300);
+    }
 
     #[test]
     fn cumulative_totals_become_daily_deltas() {

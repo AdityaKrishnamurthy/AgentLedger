@@ -181,6 +181,7 @@ pub struct Derived {
     pub total: Usage,
     pub cost: f64,
     pub bytes: u64,
+    pub reported_cost: f64,
     pub unpriced_tokens: u64,
     pub unpriced_models: Vec<String>,
     pub bars: Vec<Bar>,
@@ -249,6 +250,7 @@ pub fn derive(sessions: &[Session], f: &Filter) -> Derived {
         }
         let mut seen_models: Vec<&str> = Vec::new();
         for b in s.buckets.iter().filter(|b| b.day >= f.from && b.day <= f.to) {
+            d.reported_cost += b.reported_cost.unwrap_or(0.0);
             let m = models.entry((b.model.as_str(), s.provider)).or_insert_with(|| ModelAgg {
                 model: b.model.clone(),
                 provider: s.provider,

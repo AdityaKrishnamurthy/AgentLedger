@@ -1188,7 +1188,7 @@ impl App {
         c.fill(R::new(self.side_w(), self.header_h() - 1, self.client.0 - self.side_w(), 1), th().line);
     }
 
-    fn cards(&self, c: &mut Canvas, _f: &mut Frame, y: i32, _clip: &R) -> i32 {
+    fn cards(&self, c: &mut Canvas, f: &mut Frame, y: i32, clip: &R) -> i32 {
         let fo = &self.fonts;
         let d = &self.derived;
         let gap = self.p(12);
@@ -1198,13 +1198,13 @@ impl App {
         let cost_sub = if d.unpriced_tokens > 0 {
             format!("{} tokens have no list price", fmt::tokens(d.unpriced_tokens))
         } else if d.total.total() == 0 {
-            "nothing billed in this range".to_string()
+            "No token usage in this range".to_string()
         } else {
-            "if billed at API list prices".to_string()
+            "Tool-reported + list-price estimates".to_string()
         };
         let cards = [
             ("Tokens", fmt::tokens(t.total()), format!("in {} · out {} · cache {}", fmt::tokens(t.input), fmt::tokens(t.output), fmt::tokens(t.cache())), th().accent),
-            ("API value", fmt::cost(d.cost), cost_sub, th().good),
+            ("API cost estimate", fmt::cost(d.cost), cost_sub, th().good),
             ("Sessions", fmt::group(d.rows.len() as u64), format!("{} · {} active days", fmt::plural(d.folders.len(), "folder", "folders"), d.active_days), Provider::ClaudeCode.color()),
             ("On disk", fmt::bytes(d.bytes), "logs, checkpoints and tool output".to_string(), Provider::Antigravity.color()),
         ];
@@ -1218,6 +1218,14 @@ impl App {
             c.text(label, R::new(r.x + self.p(28), r.y + self.p(13), r.w - self.p(40), self.p(18)), fo.small_md, th().dim, LEFT);
             c.text(value, R::new(r.x + self.p(16), r.y + self.p(36), r.w - self.p(32), self.p(36)), fo.num, th().text, LEFT);
             c.text(sub, R::new(r.x + self.p(16), r.y + self.p(75), r.w - self.p(32), self.p(16)), fo.tiny, th().faint, LEFT);
+            if i == 1 {
+                f.tip(r, clip, format!(
+                    "Tool-reported: {}\nList-price estimate: {}\nUnpriced tokens: {}",
+                    fmt::cost(d.reported_cost),
+                    fmt::cost((d.cost - d.reported_cost).max(0.0)),
+                    fmt::tokens(d.unpriced_tokens),
+                ));
+            }
         }
         y + h
     }
@@ -1763,7 +1771,13 @@ impl App {
         );
         c.text(&label, R::new(tx + self.p(12), r.y + self.p(28), nw - self.p(12), self.p(16)), fo.tiny, th().faint, LEFT);
         let u = m.usage;
-        let cost = if m.priced { fmt::cost(m.cost) } else { "—".to_string() };
+        let cost = if m.priced {
+            fmt::cost(m.cost)
+        } else if m.cost > 0.0 {
+            format!("{}+", fmt::cost(m.cost))
+        } else {
+            "—".to_string()
+        };
         if !m.priced {
             #[cfg(target_os = "windows")]
             let tip = "No list price known. Add one in %LOCALAPPDATA%\\AgentLedger\\prices.json"

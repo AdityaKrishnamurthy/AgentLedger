@@ -1,9 +1,8 @@
 //! API list prices, used to estimate what the logged tokens would cost if
 //! billed per token. Lookup order:
 //!   1. `%LOCALAPPDATA%\AgentLedger\prices.json` (your own overrides)
-//!   2. the built-in Anthropic table below
-//!   3. LiteLLM's public price list, if T3 Code has cached a copy locally
-//!   4. a small built-in table for common OpenAI / Google models
+//!   2. built-in standard API rates for known models
+//!   3. exact models from LiteLLM's local T3 Code cache
 //!
 //! Nothing is fetched from the network.
 
@@ -72,18 +71,32 @@ const CLAUDE: &[(&str, f64, f64, f64)] = &[
     ("claude-3-5-haiku", 0.80, 4.0, 0.08),
 ];
 
-/// Fallbacks when no LiteLLM copy is on disk.
-const OTHERS: &[(&str, f64, f64, f64)] = &[
-    ("gpt-5-codex", 1.25, 10.0, 0.125),
-    ("gpt-5-mini", 0.25, 2.0, 0.025),
-    ("gpt-5-nano", 0.05, 0.40, 0.005),
-    ("gpt-5", 1.25, 10.0, 0.125),
-    ("gpt-4.1", 2.0, 8.0, 0.50),
-    ("o4-mini", 1.10, 4.40, 0.275),
-    ("o3", 2.0, 8.0, 0.50),
-    ("gemini-2.5-pro", 1.25, 10.0, 0.31),
-    ("gemini-2.5-flash-lite", 0.10, 0.40, 0.025),
-    ("gemini-2.5-flash", 0.30, 2.50, 0.075),
+/// Standard text rates in USD per million tokens, including explicit cache writes.
+type Rate = (&'static str, f64, f64, f64, f64, f64);
+const OTHERS: &[Rate] = &[
+    // https://developers.openai.com/api/docs/pricing
+    ("gpt-6.3-astra", 8.0, 40.0, 0.40, 10.0, 20.0),
+    ("gpt-6.2-astra", 8.0, 40.0, 0.40, 10.0, 20.0),
+    ("gpt-6.2-sol", 2.0, 10.0, 0.10, 2.5, 5.0),
+    ("gpt-6.1-sol", 2.0, 10.0, 0.10, 2.5, 5.0),
+    ("gpt-6-sol", 2.0, 10.0, 0.10, 2.5, 5.0),
+    ("gpt-5.4", 2.50, 15.0, 0.25, 0.0, 0.0),
+    ("gpt-5.3-codex", 1.75, 14.0, 0.175, 0.0, 0.0),
+    ("gpt-5.2-codex", 1.75, 14.0, 0.175, 0.0, 0.0),
+    ("gpt-5-codex", 1.25, 10.0, 0.125, 0.0, 0.0),
+    ("gpt-5-mini", 0.25, 2.0, 0.025, 0.0, 0.0),
+    ("gpt-5-nano", 0.05, 0.40, 0.005, 0.0, 0.0),
+    ("gpt-5", 1.25, 10.0, 0.125, 0.0, 0.0),
+    ("gpt-4.1", 2.0, 8.0, 0.50, 0.0, 0.0),
+    ("o4-mini", 1.10, 4.40, 0.275, 0.0, 0.0),
+    ("o3", 2.0, 8.0, 0.50, 0.0, 0.0),
+    // https://ai.google.dev/gemini-api/docs/pricing
+    ("gemini-4-hydrogen", 1.5, 7.5, 0.075, 0.0, 0.0),
+    ("gemini-4-neon", 3.0, 15.0, 0.15, 0.0, 0.0),
+    ("gemini-3.8-flash", 1.5, 7.5, 0.15, 0.0, 0.0),
+    ("gemini-2.5-pro", 1.25, 10.0, 0.31, 0.0, 0.0),
+    ("gemini-2.5-flash-lite", 0.10, 0.40, 0.025, 0.0, 0.0),
+    ("gemini-2.5-flash", 0.30, 2.50, 0.075, 0.0, 0.0),
 ];
 
 #[derive(Deserialize)]
@@ -132,6 +145,15 @@ pub fn normalize(model: &str) -> String {
     if let Some(i) = m.find('@') {
         m.truncate(i);
     }
+    // OpenAI dashed snapshot dates and Anthropic compact snapshot dates.
+    if m.len() >= 11 {
+        let split = m.len() - 11;
+        if let Some(date) = m.get(split..).and_then(|tail| tail.strip_prefix('-')) {
+            if crate::time::parse_ymd(date).is_some() {
+                m.truncate(split);
+            }
+        }
+    }
     // Trailing -vN:N and -YYYYMMDD snapshot markers.
     for _ in 0..2 {
         if let Some(i) = m.rfind('-') {
@@ -142,13 +164,6 @@ pub fn normalize(model: &str) -> String {
         }
     }
     m
-}
-
-fn longest_prefix<'a>(table: &'a [(&'a str, f64, f64, f64)], m: &str) -> Option<&'a (&'a str, f64, f64, f64)> {
-    table
-        .iter()
-        .filter(|(k, ..)| m == *k || m.starts_with(&format!("{k}-")) || m.starts_with(&format!("{k}.")))
-        .max_by_key(|(k, ..)| k.len())
 }
 
 impl Pricing {
@@ -178,7 +193,7 @@ impl Pricing {
                         continue;
                     }
                     let k = normalize(&key);
-                    let hit = wanted.iter().any(|w| *w == k || w.starts_with(&format!("{k}-")));
+                    let hit = wanted.contains(&k);
                     if !hit || p.lite.contains_key(&k) && key.contains('/') {
                         continue;
                     }
@@ -187,9 +202,9 @@ impl Pricing {
                         Price {
                             input: i,
                             output: o,
-                            cache_read: e.cache_read_input_token_cost.unwrap_or(i * 0.1),
-                            cache_write: e.cache_creation_input_token_cost.unwrap_or(i * 1.25),
-                            cache_write_1h: i * 2.0,
+                            cache_read: e.cache_read_input_token_cost.unwrap_or(i),
+                            cache_write: e.cache_creation_input_token_cost.unwrap_or(0.0),
+                            cache_write_1h: e.cache_creation_input_token_cost.unwrap_or(0.0),
                         },
                     );
                 }
@@ -204,28 +219,40 @@ impl Pricing {
         if let Some(p) = self.overrides.get(&m) {
             return Some(*p);
         }
-        if m.starts_with("claude-") {
-            if let Some((_, i, o, r)) = longest_prefix(CLAUDE, &m) {
-                return Some(Price::mtok(*i, *o, *r));
-            }
+        if m.ends_with("-free") {
+            return None;
         }
-        if let Some(p) = self.lite.get(&m) {
-            return Some(*p);
+        let claude = m.strip_suffix("-thinking").unwrap_or(&m);
+        if let Some((_, input, output, read)) = CLAUDE.iter().find(|(key, ..)| *key == claude) {
+            return Some(Price::mtok(*input, *output, *read));
         }
-        if let Some((_, p)) = self
-            .lite
-            .iter()
-            .filter(|(k, _)| k.len() >= 4 && m.starts_with(&format!("{k}-")))
-            .max_by_key(|(k, _)| k.len())
+        if let Some((_, input, output, read, write, long_write)) =
+            OTHERS.iter().find(|(key, ..)| *key == m)
         {
-            return Some(*p);
+            return Some(Price {
+                input: input / 1e6,
+                output: output / 1e6,
+                cache_read: read / 1e6,
+                cache_write: write / 1e6,
+                cache_write_1h: long_write / 1e6,
+            });
         }
-        longest_prefix(OTHERS, &m).map(|(_, i, o, r)| Price::mtok(*i, *o, *r))
+        self.lite.get(&m).copied()
     }
 
-    pub fn cost(&self, model: &str, u: &Usage) -> Option<f64> {
-        self.price(model).map(|p| p.cost(u))
+    pub fn cost(&self, model: &str, day: i32, u: &Usage) -> Option<f64> {
+        let normalized = normalize(model);
+        let price = self.price(model)?;
+        if normalized == "gemini-3.8-flash"
+            && !self.overrides.contains_key(&normalized)
+            && day < crate::time::parse_ymd("2027-01-01").unwrap()
+        {
+            // The introductory pricing applied through December 2026.
+            return Some(price.cost(u) / 2.0);
+        }
+        Some(price.cost(u))
     }
+
 }
 
 #[cfg(test)]
@@ -241,6 +268,23 @@ mod tests {
     }
 
     #[test]
+    fn uses_standard_rates_and_applies_the_flash_introductory_price_by_day() {
+        let p = Pricing::default();
+        let tokens = Usage {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 1_000_000,
+            cache_write: 1_000_000,
+            ..Default::default()
+        };
+        let december = crate::time::parse_ymd("2026-12-23").unwrap();
+        let january = crate::time::parse_ymd("2027-01-01").unwrap();
+        assert!((p.cost("gpt-6.2-sol", december, &tokens).unwrap() - 14.6).abs() < 1e-9);
+        assert!((p.cost("gemini-3.8-flash", december, &tokens).unwrap() - 4.575).abs() < 1e-9);
+        assert!((p.cost("gemini-3.8-flash", january, &tokens).unwrap() - 9.15).abs() < 1e-9);
+    }
+
+    #[test]
     fn claude_prices_pick_the_most_specific_model() {
         let p = Pricing::default();
         let opus55 = p.price("claude-opus-5-5").unwrap();
@@ -251,6 +295,9 @@ mod tests {
         // 4 + 20 + 0.20 + 5 (1.25x) + 8 (2x)
         assert!((opus55.cost(&u) - 37.2).abs() < 1e-6);
         assert!(p.price("totally-unknown-model").is_none());
-        assert!(p.price("gpt-5-codex-mini").is_some());
+        assert!(p.price("gpt-5-codex-mini").is_none());
+        assert!(p.price("gpt-5.99-unknown").is_none());
+        assert!(p.price("gemini-3.8-flash-experimental").is_none());
+        assert_eq!(normalize("gpt-5.4-2026-03-05"), "gpt-5.4");
     }
 }

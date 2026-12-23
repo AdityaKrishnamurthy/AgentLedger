@@ -87,6 +87,13 @@ pub fn run(args: &[String]) {
         }
         return;
     }
+    let mut clients = std::collections::BTreeMap::<&str, (u64, f64)>::new();
+    for row in &d.rows {
+        let client = scan.sessions[row.idx].client.as_str();
+        let total = clients.entry(client).or_default();
+        total.0 += row.usage.total();
+        total.1 += row.cost;
+    }
     let out = json!({
         "range": { "kind": kind.label(), "from": fmt_ymd(from), "to": fmt_ymd(to) },
         "scan": { "millis": scan.millis, "parsed_files": scan.parsed, "cached_files": scan.cached, "notes": scan.notes, "price_sources": scan.pricing.sources },
@@ -98,6 +105,8 @@ pub fn run(args: &[String]) {
             "cache_read": d.total.cache_read,
             "cache_write": d.total.cache_write + d.total.cache_write_1h,
             "cost_usd": (d.cost * 100.0).round() / 100.0,
+            "tool_reported_cost_usd": (d.reported_cost * 100.0).round() / 100.0,
+            "list_price_estimate_usd": ((d.cost - d.reported_cost).max(0.0) * 100.0).round() / 100.0,
             "unpriced_tokens": d.unpriced_tokens,
             "bytes": d.bytes,
             "active_days": d.active_days,
@@ -106,10 +115,14 @@ pub fn run(args: &[String]) {
             let a = d.providers[p.index()];
             json!({ "agent": p.label(), "sessions": a.sessions, "tokens": a.usage.total(), "cost_usd": (a.cost * 100.0).round() / 100.0 })
         }).collect::<Vec<_>>(),
-        "clients": d.clients.iter().map(|(c, n)| json!({ "client": c, "sessions": n })).collect::<Vec<_>>(),
+        "clients": d.clients.iter().map(|(name, sessions)| {
+            let (tokens, cost) = clients.get(name.as_str()).copied().unwrap_or_default();
+            json!({ "client": name, "sessions": sessions, "tokens": tokens, "cost_usd": (cost * 100.0).round() / 100.0 })
+        }).collect::<Vec<_>>(),
         "models": d.models.iter().map(|m| json!({
             "model": m.model, "agent": m.provider.label(), "tokens": m.usage.total(),
-            "cost_usd": if m.priced { Some((m.cost * 100.0).round() / 100.0) } else { None },
+            "cost_usd": if m.priced || m.cost > 0.0 { Some((m.cost * 100.0).round() / 100.0) } else { None },
+            "fully_priced": m.priced,
         })).collect::<Vec<_>>(),
         "folders": d.folders.iter().take(50).map(|f| json!({
             "folder": f.path, "name": folder_name(&f.path), "sessions": f.rows.len(),

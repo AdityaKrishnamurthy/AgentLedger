@@ -147,6 +147,7 @@ fn meta_cwd(p: &Path) -> Option<String> {
 struct Call {
     ts: i64,
     model: u64,
+    model_name: Option<String>,
     usage: Usage,
 }
 
@@ -202,6 +203,9 @@ impl Calls {
                 if e.model == 0 {
                     e.model = call.model;
                 }
+                if e.model_name.is_none() {
+                    e.model_name = call.model_name;
+                }
             }
             None => {
                 self.by_key.insert(key, call);
@@ -243,6 +247,7 @@ impl Calls {
                             Call {
                                 ts,
                                 model: u.int(1),
+                                model_name: None,
                                 usage,
                             },
                         );
@@ -266,10 +271,14 @@ impl Calls {
             for ub in g.all_bytes(4) {
                 let Some(u) = Msg::parse(ub) else { continue };
                 let model = if u.int(1) != 0 { u.int(1) } else { gen_model };
-                self.name(model, g.text(19));
+                // The generation's model name labels its own enum, not any
+                // auxiliary usage entry returned alongside it.
+                let model_name = (model == gen_model)
+                    .then(|| g.text(19).map(str::to_owned))
+                    .flatten();
                 let usage = usage_of(&u);
                 if !usage.is_zero() {
-                    self.add(call_key(&u), Call { ts, model, usage });
+                    self.add(call_key(&u), Call { ts, model, model_name, usage });
                 }
             }
         }
@@ -395,11 +404,13 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
             let ts = if c.ts > 0 { c.ts } else { s.modified };
             started = started.min(ts);
             updated = updated.max(ts);
-            let model = calls
-                .names
-                .get(&c.model)
-                .cloned()
-                .unwrap_or_else(|| "gemini".to_string());
+            let model = c.model_name
+                .or_else(|| calls.names.get(&c.model).cloned())
+                .unwrap_or_else(|| if c.model == 0 {
+                    "unknown Antigravity model".to_string()
+                } else {
+                    format!("Antigravity model #{}", c.model)
+                });
             per.entry((local_day(ts), model)).or_default().add(&c.usage);
         }
         if updated <= 0 {

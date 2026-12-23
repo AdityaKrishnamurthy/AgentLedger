@@ -50,11 +50,12 @@ Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/rele
 | **Antigravity (app)** | `~/.gemini/antigravity/conversations/*.db` | Yes | List price | Recycle Bin |
 | **Antigravity CLI** | `~/.gemini/antigravity-cli/conversations/*.db`, `~/.t3/userdata/providers/antigravity` | Yes | List price | Recycle Bin |
 | **Gemini CLI** | `~/.gemini/tmp/*/chats` | Yes | List price | Recycle Bin |
-| **OpenCode** | `~/.local/share/opencode/opencode.db` | Yes | Reported by OpenCode | `opencode session delete` |
+| **OpenCode desktop and CLI** | `~/.local/share/opencode/opencode.db` | Yes | Reported when available, otherwise estimated | `opencode session delete` |
 | **Freebuff** | `~/.config/manicode/projects/*/chats/*` | Sessions & disk only | — | Recycle Bin / Trash |
 
-- On Linux, the scanners also honor `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME` (the parent of `.gemini`), and `XDG_DATA_HOME` for OpenCode.
+- Codex honors `CODEX_HOME`, Gemini and Antigravity honor `GEMINI_CLI_HOME` (the parent of `.gemini`), and OpenCode honors `XDG_DATA_HOME` and `OPENCODE_DB`. On Linux, Claude also honors `CLAUDE_CONFIG_DIR`.
 - Agents with no sessions in the selected range are hidden from the sidebar.
+- Agent Ledger counts a Codex session once across local and T3 Code history. OpenCode desktop and CLI use the same session store and appear together.
 - Client wrappers like **T3 Code** appear under **Clients**, so you can filter by either client or underlying agent.
 - **Accounting:** Claude Code messages are deduplicated per message and request ID (keeping the largest value per token kind, with advisor calls added on their own model). Antigravity protobuf usage in `steps` and `gen_metadata` is deduplicated by ID.
 - Cloud-only chats (`claude.ai`, ChatGPT apps) leave no local token logs and cannot be counted.
@@ -66,9 +67,10 @@ Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/rele
 - **Time ranges & filtering** — 1, 2, 3, and 6 months, 1 year, all time, or custom dates; filter by agent and client; search across sessions and folders.
 - **Token breakdown & pricing** — Input, cache read, cache write, output, and reasoning tokens (with hover tooltips), readable model names, and API cost estimates using:
   1. Custom overrides in `prices.json` in the [configuration directory](#architecture--local-files)
-  2. Published Anthropic Claude prices (including 5-minute and 1-hour cache writes)
-  3. Cached LiteLLM price list (if present from T3 Code)
-  4. Built-in fallbacks for common OpenAI and Gemini models
+  2. Published standard text rates for supported Anthropic, OpenAI, and Gemini models
+  3. Exact model matches in the LiteLLM price list cached by T3 Code
+
+  The total combines OpenCode's recorded amounts (including documented free tiers) and list-price estimates for other usage. Models without a verified rate are marked unpriced. Estimates exclude subscription charges, tool fees, and request-specific pricing tiers when the logs omit them. The JSON report includes both cost subtotals and usage by client.
 - **Charts & tables** — Three chart views (tokens per day by agent, by token type, or running total **Progress**) plus sortable **Folders**, **Sessions**, and **Models** tables.
 - **Safe cleanup** — Delete selected sessions, all sessions in a folder, sessions older than 30 days, or empty sessions. Files go to the **Recycle Bin** on Windows or **Trash** on Linux (except OpenCode, which uses `opencode session delete`). Sessions written in the last 10 minutes are marked **Live** and protected. Close Antigravity before deleting its conversations.
 - **Themes & rendering** — Midnight, Graphite, Light, and Sand themes with 6 accent presets or any custom color, DirectWrite on Windows, Pango on Linux, label caching, and eased scrolling.

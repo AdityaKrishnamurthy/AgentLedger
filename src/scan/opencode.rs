@@ -15,14 +15,19 @@ use std::path::{Path, PathBuf};
 #[serde(untagged)]
 enum ModelField {
     Str(String),
-    Obj { id: Option<String> },
+    Obj {
+        id: Option<String>,
+        #[serde(rename = "providerID", alias = "providerId")]
+        provider: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
 struct Msg {
     role: Option<String>,
-    #[serde(default)]
-    cost: f64,
+    cost: Option<f64>,
+    #[serde(rename = "providerID")]
+    provider: Option<String>,
     tokens: Option<Tokens>,
     #[serde(rename = "modelID")]
     model_id: Option<String>,
@@ -36,9 +41,21 @@ impl Msg {
         }
         match self.model.as_ref()? {
             ModelField::Str(s) if !s.is_empty() => Some(s.as_str()),
-            ModelField::Obj { id: Some(s) } if !s.is_empty() => Some(s.as_str()),
+            ModelField::Obj { id: Some(s), .. } if !s.is_empty() => Some(s.as_str()),
             _ => None,
         }
+    }
+
+    fn reported_cost(&self) -> Option<f64> {
+        let cost = self.cost.filter(|cost| cost.is_finite() && *cost >= 0.0)?;
+        // OpenCode writes a default zero even when a paid model has no recorded price.
+        let nested_provider = match self.model.as_ref() {
+            Some(ModelField::Obj { provider, .. }) => provider.as_deref(),
+            _ => None,
+        };
+        let free = self.provider.as_deref().or(nested_provider) == Some("opencode")
+            && self.model_name().is_some_and(|model| model.ends_with("-free"));
+        (cost > 0.0 || free).then_some(cost)
     }
 }
 
@@ -101,31 +118,27 @@ fn has_table(c: &Connection, name: &str) -> bool {
 }
 
 fn db_path(home: &Path) -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let p = crate::store::xdg_home("XDG_DATA_HOME", home, ".local/share")
-            .join("opencode")
-            .join("opencode.db");
-        p.exists().then_some(p)
+    let data = super::agent_home("XDG_DATA_HOME", home.join(".local/share")).join("opencode");
+    if let Some(override_path) = std::env::var_os("OPENCODE_DB").filter(|value| !value.is_empty()) {
+        if override_path == ":memory:" {
+            return None;
+        }
+        let db = data.join(override_path);
+        return db.is_file().then_some(db);
+    }
+
+    let default = data.join("opencode.db");
+    if default.is_file() {
+        return Some(default);
     }
     #[cfg(target_os = "windows")]
-    {
-        let primary = home
-            .join(".local")
-            .join("share")
-            .join("opencode")
-            .join("opencode.db");
-        if primary.exists() {
-            return Some(primary);
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        let fallback = PathBuf::from(local).join("opencode/opencode.db");
+        if fallback.is_file() {
+            return Some(fallback);
         }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            let alt = PathBuf::from(local).join("opencode").join("opencode.db");
-            if alt.exists() {
-                return Some(alt);
-            }
-        }
-        None
     }
+    None
 }
 
 pub fn scan(home: &Path) -> Result<Vec<Session>, String> {
@@ -174,7 +187,7 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
         .collect();
     let root_of = |id: &str| root(&parent, id);
 
-    type DailyUsage = HashMap<(i32, String), (Usage, f64)>;
+    type DailyUsage = HashMap<(i32, String, bool), (Usage, f64)>;
     let mut buckets: HashMap<String, DailyUsage> = HashMap::new();
     let mut messages: HashMap<String, u32> = HashMap::new();
     let mut bytes: HashMap<String, u64> = HashMap::new();
@@ -186,7 +199,7 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
         };
         let mut st = c.prepare(msg_sql).map_err(|e| e.to_string())?;
         let mut q = st.query([]).map_err(|e| e.to_string())?;
-        while let Ok(Some(r)) = q.next() {
+        while let Some(r) = q.next().map_err(|e| e.to_string())? {
             let (Ok(sid), Ok(t), Ok(data)) = (
                 r.get::<_, String>(0),
                 r.get::<_, i64>(1),
@@ -204,7 +217,9 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
             match role {
                 Some("user") => *messages.entry(root).or_default() += 1,
                 Some("assistant") => {
-                    let Some(ref tk) = m.tokens else { continue };
+                    let reported = m.reported_cost();
+                    let empty_tokens = Tokens::default();
+                    let tk = m.tokens.as_ref().unwrap_or(&empty_tokens);
                     let u = Usage {
                         input: tk.input,
                         output: tk.output + tk.reasoning,
@@ -213,17 +228,17 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
                         cache_write_1h: 0,
                         reasoning: tk.reasoning,
                     };
-                    if u.is_zero() && m.cost == 0.0 {
+                    if u.is_zero() && reported.unwrap_or(0.0) == 0.0 {
                         continue;
                     }
                     let model = m.model_name().unwrap_or("unknown").to_string();
                     let e = buckets
                         .entry(root)
                         .or_default()
-                        .entry((local_day(t / 1000), model))
+                        .entry((local_day(t / 1000), model, reported.is_some()))
                         .or_default();
                     e.0.add(&u);
-                    e.1 += m.cost;
+                    e.1 += reported.unwrap_or(0.0);
                 }
                 _ => {}
             }
@@ -250,11 +265,11 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
             .remove(&r.id)
             .unwrap_or_default()
             .into_iter()
-            .map(|((day, model), (usage, cost))| Bucket {
+            .map(|((day, model, has_reported), (usage, cost))| Bucket {
                 day,
                 model,
                 usage,
-                reported_cost: (cost > 0.0).then_some(cost),
+                reported_cost: has_reported.then_some(cost),
                 cost: None,
             })
             .collect();
@@ -340,6 +355,41 @@ mod tests {
         assert_eq!(s2[0].buckets[0].usage.input, 200);
         assert_eq!(s2[0].buckets[0].usage.output, 45);
         assert_eq!(s2[0].buckets[0].usage.cache_read, 1000);
+        assert_eq!(s2[0].buckets[0].reported_cost, Some(0.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_reported_and_missing_cost_and_preserves_free_usage() {
+        let db = std::env::temp_dir().join(format!("ledger-opencode-test-{}.db", std::process::id()));
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE session (id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+                 CREATE TABLE message (session_id TEXT, time_created INTEGER, data TEXT);
+                 INSERT INTO session VALUES ('s', NULL, '', 'Test', 1765210000000, 1765210000000);
+                 INSERT INTO session VALUES ('child', 's', '', 'Agent', 1765210000000, 1765210000000);",
+            ).unwrap();
+            for (id, msg) in [
+                ("s", r#"{"role":"assistant","providerID":"opencode","modelID":"example-free","cost":0,"tokens":{"input":100}}"#),
+                ("s", r#"{"role":"assistant","providerID":"openai","modelID":"gpt-5","cost":0.02,"tokens":{"input":200,"output":20,"reasoning":5}}"#),
+                ("child", r#"{"role":"assistant","providerID":"openai","modelID":"gpt-5","cost":0,"tokens":{"input":300}}"#),
+                ("child", r#"{"role":"assistant","modelID":"gpt-5","cost":0.03}"#),
+            ] {
+                c.execute("INSERT INTO message VALUES (?1, 1765210000000, ?2)", [id, msg]).unwrap();
+            }
+        }
+        let sessions = scan_db(&db).unwrap();
+        std::fs::remove_file(&db).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let buckets = &sessions[0].buckets;
+        let free = buckets.iter().find(|b| b.model == "example-free").unwrap();
+        assert_eq!(free.reported_cost, Some(0.0));
+        assert_eq!(free.usage.input, 100);
+        let estimated = buckets.iter().find(|b| b.reported_cost.is_none()).unwrap();
+        assert_eq!(estimated.usage.input, 300);
+        let reported = buckets.iter().find(|b| b.model == "gpt-5" && b.reported_cost.is_some()).unwrap();
+        assert_eq!(reported.reported_cost, Some(0.05));
+        assert_eq!(reported.usage.output, 25);
     }
 }

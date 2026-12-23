@@ -68,7 +68,6 @@ pub fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-#[cfg(target_os = "linux")]
 fn agent_home(variable: &str, fallback: PathBuf) -> PathBuf {
     std::env::var_os(variable)
         .filter(|value| !value.is_empty())
@@ -77,7 +76,6 @@ fn agent_home(variable: &str, fallback: PathBuf) -> PathBuf {
 }
 
 fn gemini_dir(home: &Path) -> PathBuf {
-    #[cfg(target_os = "linux")]
     let home = agent_home("GEMINI_CLI_HOME", home.to_path_buf());
     home.join(".gemini")
 }
@@ -214,10 +212,7 @@ struct CacheEntryOut<'a> {
     session: Option<&'a Session>,
 }
 
-#[cfg(target_os = "windows")]
-const CACHE_VERSION: u32 = 2;
-#[cfg(target_os = "linux")]
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 pub fn scan_all() -> ScanResult {
     let started = Instant::now();
@@ -290,6 +285,7 @@ pub fn scan_all() -> ScanResult {
     }
     sessions.extend(freebuff::scan(&home));
     antigravity::scan(&home, &mut sessions, &mut notes);
+    codex::deduplicate(&mut sessions);
     codex::apply_titles(&home, &mut sessions);
 
     let models: BTreeSet<&str> = sessions
@@ -300,7 +296,7 @@ pub fn scan_all() -> ScanResult {
     drop(models);
     for s in &mut sessions {
         for b in &mut s.buckets {
-            b.cost = b.reported_cost.or_else(|| pricing.cost(&b.model, &b.usage));
+            b.cost = b.reported_cost.or_else(|| pricing.cost(&b.model, b.day, &b.usage));
         }
     }
 
