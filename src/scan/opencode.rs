@@ -54,7 +54,9 @@ impl Msg {
             _ => None,
         };
         let free = self.provider.as_deref().or(nested_provider) == Some("opencode")
-            && self.model_name().is_some_and(|model| model.ends_with("-free"));
+            && self
+                .model_name()
+                .is_some_and(|model| model.ends_with("-free"));
         (cost > 0.0 || free).then_some(cost)
     }
 }
@@ -361,7 +363,8 @@ mod tests {
 
     #[test]
     fn splits_reported_and_missing_cost_and_preserves_free_usage() {
-        let db = std::env::temp_dir().join(format!("ledger-opencode-test-{}.db", std::process::id()));
+        let db =
+            std::env::temp_dir().join(format!("ledger-opencode-test-{}.db", std::process::id()));
         {
             let c = Connection::open(&db).unwrap();
             c.execute_batch(
@@ -371,12 +374,28 @@ mod tests {
                  INSERT INTO session VALUES ('child', 's', '', 'Agent', 1765210000000, 1765210000000);",
             ).unwrap();
             for (id, msg) in [
-                ("s", r#"{"role":"assistant","providerID":"opencode","modelID":"example-free","cost":0,"tokens":{"input":100}}"#),
-                ("s", r#"{"role":"assistant","providerID":"openai","modelID":"gpt-5","cost":0.02,"tokens":{"input":200,"output":20,"reasoning":5}}"#),
-                ("child", r#"{"role":"assistant","providerID":"openai","modelID":"gpt-5","cost":0,"tokens":{"input":300}}"#),
-                ("child", r#"{"role":"assistant","modelID":"gpt-5","cost":0.03}"#),
+                (
+                    "s",
+                    r#"{"role":"assistant","providerID":"opencode","modelID":"example-free","cost":0,"tokens":{"input":100}}"#,
+                ),
+                (
+                    "s",
+                    r#"{"role":"assistant","providerID":"openai","modelID":"gpt-5","cost":0.02,"tokens":{"input":200,"output":20,"reasoning":5}}"#,
+                ),
+                (
+                    "child",
+                    r#"{"role":"assistant","providerID":"openai","modelID":"gpt-5","cost":0,"tokens":{"input":300}}"#,
+                ),
+                (
+                    "child",
+                    r#"{"role":"assistant","modelID":"gpt-5","cost":0.03}"#,
+                ),
             ] {
-                c.execute("INSERT INTO message VALUES (?1, 1765210000000, ?2)", [id, msg]).unwrap();
+                c.execute(
+                    "INSERT INTO message VALUES (?1, 1765210000000, ?2)",
+                    [id, msg],
+                )
+                .unwrap();
             }
         }
         let sessions = scan_db(&db).unwrap();
@@ -388,7 +407,10 @@ mod tests {
         assert_eq!(free.usage.input, 100);
         let estimated = buckets.iter().find(|b| b.reported_cost.is_none()).unwrap();
         assert_eq!(estimated.usage.input, 300);
-        let reported = buckets.iter().find(|b| b.model == "gpt-5" && b.reported_cost.is_some()).unwrap();
+        let reported = buckets
+            .iter()
+            .find(|b| b.model == "gpt-5" && b.reported_cost.is_some())
+            .unwrap();
         assert_eq!(reported.reported_cost, Some(0.05));
         assert_eq!(reported.usage.output, 25);
     }
