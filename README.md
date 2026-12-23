@@ -31,11 +31,11 @@ For Linux, use the [build and install instructions](#linux).
 
 Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/releases):
 
-- **Installer (`AgentLedger-Setup-1.0.0.exe`)** — Installs per-user under `%LOCALAPPDATA%\Programs\AgentLedger` (no admin rights needed), creates a Start Menu shortcut (and optional desktop shortcut), and registers in **Settings > Apps**.
+- **Installer (`AgentLedger-Setup-1.4.0.exe`)** — Installs per-user under `%LOCALAPPDATA%\Programs\AgentLedger` (no admin rights needed), creates a Start Menu shortcut (and optional desktop shortcut), and registers in **Settings > Apps**.
   - Re-running setup updates in place.
-  - Silent install: `AgentLedger-Setup-1.0.0.exe /S`
+  - Silent install: `AgentLedger-Setup-1.4.0.exe /S`
   - Uninstall: **Settings > Apps** or `agent-ledger.exe --uninstall`
-- **Portable (`agent-ledger-1.0.0-portable.exe`)** — Runs directly from any folder.
+- **Portable (`agent-ledger-1.4.0-portable.exe`)** — Runs directly from any folder.
 
 > **Note:** Binaries are not code-signed yet, so Windows SmartScreen may warn on first launch. Choose **More info > Run anyway**, or verify against `SHA256SUMS.txt`.
 
