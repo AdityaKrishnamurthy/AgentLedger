@@ -64,7 +64,7 @@ Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/rele
 
 ## Features
 
-- **Time ranges & filtering** — 1, 2, 3, and 6 months, 1 year, all time, or custom dates; filter by agent and client; search across sessions and folders.
+- **Time ranges & filtering** — 1 day, 1 week (with previous/next stepping), 1, 3, and 6 months, 1 year, all time, or custom dates; filter by agent and client; search across sessions and folders.
 - **Token breakdown & pricing** — Input, cache read, cache write, output, and reasoning tokens (with hover tooltips), readable model names, and API cost estimates using:
   1. Custom overrides in `prices.json` in the [configuration directory](#architecture--local-files)
   2. Published standard text rates for supported Anthropic, OpenAI, and Gemini models

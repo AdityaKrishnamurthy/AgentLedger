@@ -63,7 +63,11 @@ pub fn card_from(d: &crate::derive::Derived, sessions: &[crate::model::Session],
         models.truncate(3);
     }
     Card {
-        range: format!("{} – {}", crate::time::fmt_day(d.from), crate::time::fmt_day(d.to)),
+        range: if d.from == d.to {
+            crate::time::fmt_day(d.from)
+        } else {
+            format!("{} – {}", crate::time::fmt_day(d.from), crate::time::fmt_day(d.to))
+        },
         scope,
         tokens: agents.iter().map(|a| a.1).sum(),
         cost: agents.iter().map(|a| a.2).sum(),

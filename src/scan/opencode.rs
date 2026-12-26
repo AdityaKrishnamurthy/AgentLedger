@@ -34,6 +34,11 @@ struct Msg {
     model: Option<ModelField>,
 }
 
+fn is_free_opencode(provider: Option<&str>, model: Option<&str>) -> bool {
+    provider.is_some_and(|p| p == "opencode" || p.starts_with("opencode-"))
+        && model.is_some_and(|m| m.ends_with("-free"))
+}
+
 impl Msg {
     fn model_name(&self) -> Option<&str> {
         if let Some(id) = self.model_id.as_deref().filter(|s| !s.is_empty()) {
@@ -46,17 +51,18 @@ impl Msg {
         }
     }
 
-    fn reported_cost(&self) -> Option<f64> {
-        let cost = self.cost.filter(|cost| cost.is_finite() && *cost >= 0.0)?;
-        // OpenCode writes a default zero even when a paid model has no recorded price.
-        let nested_provider = match self.model.as_ref() {
+    fn provider_name(&self) -> Option<&str> {
+        let nested = match self.model.as_ref() {
             Some(ModelField::Obj { provider, .. }) => provider.as_deref(),
             _ => None,
         };
-        let free = self.provider.as_deref().or(nested_provider) == Some("opencode")
-            && self
-                .model_name()
-                .is_some_and(|model| model.ends_with("-free"));
+        self.provider.as_deref().or(nested)
+    }
+
+    fn reported_cost(&self) -> Option<f64> {
+        let cost = self.cost.filter(|cost| cost.is_finite() && *cost >= 0.0)?;
+        // OpenCode writes a default zero even when a paid model has no recorded price.
+        let free = is_free_opencode(self.provider_name(), self.model_name());
         (cost > 0.0 || free).then_some(cost)
     }
 }
@@ -97,6 +103,45 @@ struct Row {
     title: String,
     created: i64,
     updated: i64,
+    /// Session-level totals stored by OpenCode v2 (includes compaction & title calls).
+    totals: Option<Usage>,
+    cost: f64,
+    model: Option<(String, Option<String>)>,
+}
+
+fn parse_session_model(raw: Option<String>) -> Option<(String, Option<String>)> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(mf) = serde_json::from_str::<ModelField>(trimmed) {
+        return match mf {
+            ModelField::Str(s) if !s.is_empty() => Some((s, None)),
+            ModelField::Obj {
+                id: Some(s),
+                provider,
+            } if !s.is_empty() => Some((s, provider)),
+            _ => None,
+        };
+    }
+    Some((trimmed.to_string(), None))
+}
+
+fn has_column(c: &Connection, table: &str, col: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut st) = c.prepare(&sql) else {
+        return false;
+    };
+    let Ok(mut q) = st.query([]) else {
+        return false;
+    };
+    while let Ok(Some(r)) = q.next() {
+        if r.get::<_, String>(1).ok().as_deref() == Some(col) {
+            return true;
+        }
+    }
+    false
 }
 
 fn root(parent: &HashMap<&str, &str>, id: &str) -> String {
@@ -134,10 +179,12 @@ fn db_path(home: &Path) -> Option<PathBuf> {
         return Some(default);
     }
     #[cfg(target_os = "windows")]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
-        let fallback = PathBuf::from(local).join("opencode/opencode.db");
-        if fallback.is_file() {
-            return Some(fallback);
+    for var in ["LOCALAPPDATA", "APPDATA"] {
+        if let Some(base) = std::env::var_os(var).filter(|value| !value.is_empty()) {
+            let fallback = PathBuf::from(base).join("opencode/opencode.db");
+            if fallback.is_file() {
+                return Some(fallback);
+            }
         }
     }
     None
@@ -160,15 +207,54 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
         return Ok(Vec::new());
     }
 
-    let session_sql = if v2 {
-        "SELECT id, parent_id, directory, title, time_created, time_updated FROM session_v2"
+    let session_table = if v2 { "session_v2" } else { "session" };
+    let has_totals = has_column(&c, session_table, "tokens_input")
+        && has_column(&c, session_table, "cost")
+        && has_column(&c, session_table, "model");
+    let session_sql = if has_totals {
+        format!(
+            "SELECT id, parent_id, directory, title, time_created, time_updated, \
+             cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, \
+             tokens_cache_write, model FROM {session_table}"
+        )
     } else {
-        "SELECT id, parent_id, directory, title, time_created, time_updated FROM session"
+        format!(
+            "SELECT id, parent_id, directory, title, time_created, time_updated \
+             FROM {session_table}"
+        )
     };
     let rows: Vec<Row> = c
-        .prepare(session_sql)
+        .prepare(&session_sql)
         .and_then(|mut st| {
             st.query_map([], |r| {
+                let (totals, cost, model) = if has_totals {
+                    let cost = r.get::<_, Option<f64>>(6)?.unwrap_or(0.0);
+                    let ti = r.get::<_, Option<i64>>(7)?.unwrap_or(0).max(0) as u64;
+                    let to = r.get::<_, Option<i64>>(8)?.unwrap_or(0).max(0) as u64;
+                    let tr = r.get::<_, Option<i64>>(9)?.unwrap_or(0).max(0) as u64;
+                    let tcr = r.get::<_, Option<i64>>(10)?.unwrap_or(0).max(0) as u64;
+                    let tcw = r.get::<_, Option<i64>>(11)?.unwrap_or(0).max(0) as u64;
+                    let model = parse_session_model(r.get::<_, Option<String>>(12)?);
+                    let u = Usage {
+                        input: ti,
+                        output: to + tr,
+                        cache_read: tcr,
+                        cache_write: tcw,
+                        cache_write_1h: 0,
+                        reasoning: tr,
+                    };
+                    (
+                        Some(u),
+                        if cost.is_finite() && cost > 0.0 {
+                            cost
+                        } else {
+                            0.0
+                        },
+                        model,
+                    )
+                } else {
+                    (None, 0.0, None)
+                };
                 Ok(Row {
                     id: r.get(0)?,
                     parent: r.get(1)?,
@@ -176,6 +262,9 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
                     title: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                     created: r.get::<_, Option<i64>>(4)?.unwrap_or(0) / 1000,
                     updated: r.get::<_, Option<i64>>(5)?.unwrap_or(0) / 1000,
+                    totals,
+                    cost,
+                    model,
                 })
             })?
             .collect()
@@ -191,6 +280,9 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
 
     type DailyUsage = HashMap<(i32, String, bool), (Usage, f64)>;
     let mut buckets: HashMap<String, DailyUsage> = HashMap::new();
+    let mut msg_usage_by_sid: HashMap<String, Usage> = HashMap::new();
+    let mut msg_cost_by_sid: HashMap<String, f64> = HashMap::new();
+    let mut last_model_by_sid: HashMap<String, (String, Option<String>)> = HashMap::new();
     let mut messages: HashMap<String, u32> = HashMap::new();
     let mut bytes: HashMap<String, u64> = HashMap::new();
     {
@@ -234,6 +326,10 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
                         continue;
                     }
                     let model = m.model_name().unwrap_or("unknown").to_string();
+                    msg_usage_by_sid.entry(sid.clone()).or_default().add(&u);
+                    *msg_cost_by_sid.entry(sid.clone()).or_default() += reported.unwrap_or(0.0);
+                    last_model_by_sid
+                        .insert(sid, (model.clone(), m.provider_name().map(str::to_string)));
                     let e = buckets
                         .entry(root)
                         .or_default()
@@ -245,6 +341,46 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
                 _ => {}
             }
         }
+    }
+
+    // Reconcile session-level overhead calls (auto-compaction, title generation)
+    // that OpenCode records in session_v2 totals without an assistant message row.
+    for r in &rows {
+        let Some(tot) = r.totals else {
+            continue;
+        };
+        let mu = msg_usage_by_sid.get(&r.id).copied().unwrap_or_default();
+        let mc = msg_cost_by_sid.get(&r.id).copied().unwrap_or(0.0);
+        let tot_out_plain = tot.output.saturating_sub(tot.reasoning);
+        let msg_out_plain = mu.output.saturating_sub(mu.reasoning);
+        let d_out_plain = tot_out_plain.saturating_sub(msg_out_plain);
+        let d_reas = tot.reasoning.saturating_sub(mu.reasoning);
+        let delta = Usage {
+            input: tot.input.saturating_sub(mu.input),
+            output: d_out_plain + d_reas,
+            cache_read: tot.cache_read.saturating_sub(mu.cache_read),
+            cache_write: tot.cache_write.saturating_sub(mu.cache_write),
+            cache_write_1h: 0,
+            reasoning: d_reas,
+        };
+        let d_cost = (r.cost - mc).max(0.0);
+        if delta.is_zero() && d_cost <= 1e-9 {
+            continue;
+        }
+        let (model, provider) = r
+            .model
+            .clone()
+            .or_else(|| last_model_by_sid.get(&r.id).cloned())
+            .unwrap_or_else(|| ("unknown".to_string(), None));
+        let has_reported = d_cost > 1e-9 || is_free_opencode(provider.as_deref(), Some(&model));
+        let day = local_day(r.updated.max(r.created));
+        let e = buckets
+            .entry(root_of(&r.id))
+            .or_default()
+            .entry((day, model, has_reported))
+            .or_default();
+        e.0.add(&delta);
+        e.1 += d_cost;
     }
     let part_sql = if v2 {
         "SELECT session_id, SUM(LENGTH(data)) FROM session_part GROUP BY session_id"
@@ -413,5 +549,48 @@ mod tests {
             .unwrap();
         assert_eq!(reported.reported_cost, Some(0.05));
         assert_eq!(reported.usage.output, 25);
+    }
+
+    #[test]
+    fn reconciles_session_v2_compaction_and_title_overhead() {
+        let db = std::env::temp_dir().join(format!(
+            "ledger-opencode-overhead-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db);
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE session_v2 (
+                    id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT,
+                    time_created INTEGER, time_updated INTEGER,
+                    cost REAL, tokens_input INTEGER, tokens_output INTEGER,
+                    tokens_reasoning INTEGER, tokens_cache_read INTEGER,
+                    tokens_cache_write INTEGER, model TEXT
+                 );
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+                 INSERT INTO session_v2 VALUES (
+                    's1', NULL, '/tmp/p', 'Work', 1797500000000, 1797500100000,
+                    0.0, 1500, 120, 30, 5000, 0,
+                    '{\"id\":\"deepseek-v4.1-flash-free\",\"providerID\":\"opencode\"}'
+                 );
+                 INSERT INTO session_message VALUES ('m1', 's1', 'user', 1797500001000, '{}');
+                 INSERT INTO session_message VALUES ('m2', 's1', 'assistant', 1797500005000,
+                    '{\"cost\":0,\"model\":{\"id\":\"deepseek-v4.1-flash-free\",\"providerID\":\"opencode\"},\"tokens\":{\"input\":1000,\"output\":100,\"reasoning\":20,\"cache\":{\"read\":4000,\"write\":0}}}'
+                 );",
+            )
+            .unwrap();
+        }
+        let sessions = scan_db(&db).unwrap();
+        let _ = std::fs::remove_file(&db);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].buckets.len(), 1);
+        let b = &sessions[0].buckets[0];
+        assert_eq!(b.usage.input, 1500);
+        assert_eq!(b.usage.output, 150); // 120 plain + 30 reasoning
+        assert_eq!(b.usage.reasoning, 30);
+        assert_eq!(b.usage.cache_read, 5000);
+        assert_eq!(b.reported_cost, Some(0.0));
     }
 }

@@ -60,6 +60,10 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 // Segoe MDL2 Assets glyphs.
 #[cfg(target_os = "windows")]
+const IC_LEFT: &str = "\u{E76B}";
+#[cfg(target_os = "linux")]
+const IC_LEFT: &str = "‹";
+#[cfg(target_os = "windows")]
 const IC_RIGHT: &str = "\u{E76C}";
 #[cfg(target_os = "linux")]
 const IC_RIGHT: &str = "›";
@@ -226,6 +230,7 @@ enum Hit {
     Agent(Option<Provider>),
     Client(Option<String>),
     Range(RangeKind),
+    RangeStep(i32),
     Tab(Tab),
     Sort(SortKey),
     Folder(String),
@@ -353,6 +358,7 @@ struct App {
     notes: Vec<String>,
 
     range: RangeKind,
+    range_offset: i32,
     custom: (i32, i32),
     provider: Option<Provider>,
     client_filter: Option<String>,
@@ -528,6 +534,7 @@ impl App {
             scan_info: None,
             notes: Vec::new(),
             range: settings.map_or(RangeKind::M3, |s| s.range),
+            range_offset: 0,
             custom: settings.map_or((today - 29, today), |s| (s.custom_from, s.custom_to)),
             provider: None,
             client_filter: None,
@@ -734,7 +741,13 @@ impl App {
     }
 
     fn recompute(&mut self) {
-        let (from, to) = derive::bounds(self.range, self.custom, time::today(), &self.sessions);
+        let (from, to) = derive::bounds_with_offset(
+            self.range,
+            self.range_offset,
+            self.custom,
+            time::today(),
+            &self.sessions,
+        );
         self.derived = derive::derive(
             &self.sessions,
             &Filter {
@@ -1145,6 +1158,91 @@ impl App {
         box_
     }
 
+    fn range_bar(&self, c: &mut Canvas, f: &mut Frame, right: i32, y: i32, clip: &R) -> R {
+        let fo = &self.fonts;
+        let full = *clip;
+        let arrow_w = self.p(22);
+        let widths: Vec<i32> = RangeKind::ALL
+            .iter()
+            .map(|r| {
+                let lw = c.measure(r.label(), fo.small_md);
+                if *r == self.range && r.steppable() {
+                    arrow_w * 2 + lw + self.p(12)
+                } else {
+                    lw + self.p(22)
+                }
+            })
+            .collect();
+        let total: i32 = widths.iter().sum::<i32>() + self.p(6);
+        let box_ = R::new(right - total, y, total, self.p(34));
+        c.panel(box_, self.p(10) as f32, th().field, th().line);
+        let mut x = box_.x + self.p(3);
+        for (rk, w) in RangeKind::ALL.iter().zip(widths) {
+            let r = R::new(x, box_.y + self.p(3), w, box_.h - self.p(6));
+            let selected = *rk == self.range;
+            if selected && rk.steppable() {
+                c.rrect(r, self.p(7) as f32, th().sel);
+                let prev = R::new(r.x, r.y, arrow_w, r.h);
+                let next = R::new(r.right() - arrow_w, r.y, arrow_w, r.h);
+                let mid = R::new(prev.right(), r.y, r.w - arrow_w * 2, r.h);
+                let unit = if *rk == RangeKind::W1 { "week" } else { "day" };
+                let current_tip = if *rk == RangeKind::W1 {
+                    "Back to this week"
+                } else {
+                    "Back to today"
+                };
+
+                if self.hot(&prev, &full) {
+                    c.rrect(prev, self.p(6) as f32, th().hover);
+                }
+                c.text(IC_LEFT, prev, fo.icon_sm, th().text, CENTER);
+                f.hit(prev, &full, Hit::RangeStep(-1));
+                f.tip(prev, &full, format!("Previous {unit}"));
+
+                if self.range_offset < 0 && self.hot(&mid, &full) {
+                    c.rrect(mid, self.p(5) as f32, th().hover);
+                }
+                c.text(rk.label(), mid, fo.small_md, th().text, CENTER);
+                f.hit(mid, &full, Hit::Range(*rk));
+                if self.range_offset < 0 {
+                    f.tip(mid, &full, current_tip.to_string());
+                }
+
+                let can_next = self.range_offset < 0;
+                if can_next && self.hot(&next, &full) {
+                    c.rrect(next, self.p(6) as f32, th().hover);
+                }
+                c.text(
+                    IC_RIGHT,
+                    next,
+                    fo.icon_sm,
+                    if can_next { th().text } else { th().faint },
+                    CENTER,
+                );
+                if can_next {
+                    f.hit(next, &full, Hit::RangeStep(1));
+                    f.tip(next, &full, format!("Next {unit}"));
+                }
+            } else {
+                if selected {
+                    c.rrect(r, self.p(7) as f32, th().sel);
+                } else if self.hot(&r, &full) {
+                    c.rrect(r, self.p(7) as f32, th().hover);
+                }
+                c.text(
+                    rk.label(),
+                    r,
+                    fo.small_md,
+                    if selected { th().text } else { th().dim },
+                    CENTER,
+                );
+                f.hit(r, &full, Hit::Range(*rk));
+            }
+            x += w;
+        }
+        box_
+    }
+
     fn header(&self, c: &mut Canvas, f: &mut Frame) {
         let fo = &self.fonts;
         let d = &self.derived;
@@ -1158,15 +1256,11 @@ impl App {
             title = format!("{title} · {cl}");
         }
         c.text(&title, R::new(x, self.p(20), self.main_w() / 2, self.p(30)), fo.h1, th().text, LEFT);
-        let sub = format!("{} · {} – {}", self.range.long(), time::fmt_day(d.from), time::fmt_day(d.to));
+        let sub = self.range.subtitle(self.range_offset, d.from, d.to);
         c.text(&sub, R::new(x, self.p(51), self.main_w() / 2, self.p(18)), fo.small, th().faint, LEFT);
 
-        let chips: Vec<(String, Hit, bool)> = RangeKind::ALL
-            .iter()
-            .map(|r| (r.label().to_string(), Hit::Range(*r), *r == self.range))
-            .collect();
         let full = R::new(0, 0, self.client.0, self.client.1);
-        self.segmented(c, f, right, self.p(24), &chips, &full);
+        self.range_bar(c, f, right, self.p(24), &full);
 
         let s = self.search_rect();
         c.panel(s, self.p(9) as f32, th().field, th().line);
@@ -1456,15 +1550,19 @@ impl App {
             };
             f.tip(col, clip, tip);
         }
-        // X labels: first, middle, last.
+        // X labels: first, middle, last (or a single centred label for 1D).
         if let (Some(first), Some(last)) = (d.bars.first(), d.bars.last()) {
             let ly = plot.bottom() + self.p(8);
-            c.text(&time::fmt_day_short(first.from), R::new(plot.x, ly, self.p(120), self.p(16)), fo.tiny, th().faint, LEFT);
-            c.text(&time::fmt_day_short(last.to), R::new(plot.right() - self.p(120), ly, self.p(120), self.p(16)), fo.tiny, th().faint, RIGHT);
-            if d.bars.len() > 4 {
-                let mid = &d.bars[d.bars.len() / 2];
-                let mx = plot.x + (d.bars.len() / 2) as i32 * plot.w / d.bars.len() as i32;
-                c.text(&time::fmt_day_short(mid.from), R::new(mx - self.p(60), ly, self.p(120), self.p(16)), fo.tiny, th().faint, CENTER);
+            if d.bars.len() == 1 {
+                c.text(&time::fmt_day(first.from), R::new(plot.x, ly, plot.w, self.p(16)), fo.tiny, th().faint, CENTER);
+            } else {
+                c.text(&time::fmt_day_short(first.from), R::new(plot.x, ly, self.p(120), self.p(16)), fo.tiny, th().faint, LEFT);
+                c.text(&time::fmt_day_short(last.to), R::new(plot.right() - self.p(120), ly, self.p(120), self.p(16)), fo.tiny, th().faint, RIGHT);
+                if d.bars.len() > 4 {
+                    let mid = &d.bars[d.bars.len() / 2];
+                    let mx = plot.x + (d.bars.len() / 2) as i32 * plot.w / d.bars.len() as i32;
+                    c.text(&time::fmt_day_short(mid.from), R::new(mx - self.p(60), ly, self.p(120), self.p(16)), fo.tiny, th().faint, CENTER);
+                }
             }
         }
         card.bottom()
@@ -2091,9 +2189,19 @@ impl App {
             }
             Hit::Range(r) => {
                 self.range = r;
+                self.range_offset = 0;
                 self.layout_edits();
                 self.save_settings();
                 self.changed();
+            }
+            Hit::RangeStep(delta) => {
+                if self.range.steppable() {
+                    let next = (self.range_offset + delta).min(0);
+                    if next != self.range_offset {
+                        self.range_offset = next;
+                        self.changed();
+                    }
+                }
             }
             Hit::Tab(t) => {
                 self.tab = t;
@@ -2596,6 +2704,14 @@ impl App {
                 self.menu = None;
                 self.export_open = true;
                 self.invalidate();
+            }
+            VK_LEFT if self.range.steppable() => {
+                self.range_offset -= 1;
+                self.changed();
+            }
+            VK_RIGHT if self.range.steppable() && self.range_offset < 0 => {
+                self.range_offset = (self.range_offset + 1).min(0);
+                self.changed();
             }
             VK_PRIOR | VK_NEXT | VK_HOME | VK_END => {
                 let page = self.client.1 - self.header_h() - self.p(60);

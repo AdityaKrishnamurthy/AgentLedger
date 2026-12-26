@@ -17,7 +17,7 @@ Usage:
                                     save the shareable usage card and exit
 
 Options:
-  --range 1m|2m|3m|6m|1y|all        date range (default 3m)
+  --range 1d|1w|1m|3m|6m|1y|all     date range (default 3m)
   --from YYYY-MM-DD --to YYYY-MM-DD custom range
   --no-cost --no-models             leave cost or top models off the card
 ";

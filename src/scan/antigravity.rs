@@ -181,19 +181,41 @@ fn merge_max(a: &mut Usage, b: &Usage) {
     a.reasoning = a.reasoning.max(b.reasoning);
 }
 
+fn usage_sig(u: &Usage) -> (u64, u64, u64, u64, u64) {
+    (u.input, u.output, u.cache_read, u.cache_write, u.reasoning)
+}
+
 #[derive(Default)]
 struct Calls {
     by_key: HashMap<String, Call>,
+    /// Unkeyed calls seen in `steps.metadata`, indexed by usage tuple so the
+    /// matching unkeyed entry in `gen_metadata` enriches it instead of doubling it.
+    unkeyed_steps: HashMap<(u64, u64, u64, u64, u64), Vec<String>>,
     names: HashMap<u64, String>,
     anon: u32,
 }
 
 impl Calls {
-    fn add(&mut self, key: Option<String>, call: Call) {
-        let key = key.unwrap_or_else(|| {
-            self.anon += 1;
-            format!("#{}", self.anon)
-        });
+    fn add(&mut self, key: Option<String>, call: Call, from_gen: bool) {
+        let key = match key {
+            Some(k) => k,
+            None => {
+                let sig = usage_sig(&call.usage);
+                if from_gen {
+                    if let Some(existing) = self.unkeyed_steps.get_mut(&sig).and_then(Vec::pop) {
+                        existing
+                    } else {
+                        self.anon += 1;
+                        format!("#{}", self.anon)
+                    }
+                } else {
+                    self.anon += 1;
+                    let k = format!("#{}", self.anon);
+                    self.unkeyed_steps.entry(sig).or_default().push(k.clone());
+                    k
+                }
+            }
+        };
         match self.by_key.get_mut(&key) {
             Some(e) => {
                 merge_max(&mut e.usage, &call.usage);
@@ -250,6 +272,7 @@ impl Calls {
                                 model_name: None,
                                 usage,
                             },
+                            false,
                         );
                     }
                 }
@@ -278,7 +301,7 @@ impl Calls {
                     .flatten();
                 let usage = usage_of(&u);
                 if !usage.is_zero() {
-                    self.add(call_key(&u), Call { ts, model, model_name, usage });
+                    self.add(call_key(&u), Call { ts, model, model_name, usage }, true);
                 }
             }
         }
@@ -400,16 +423,23 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
         let mut updated = s.modified;
         let mut per: HashMap<(i32, String), Usage> = HashMap::new();
         let n_calls = calls.by_key.len() as u32;
+        let sole_model = (calls.names.len() == 1)
+            .then(|| calls.names.values().next().cloned())
+            .flatten();
         for c in calls.by_key.into_values() {
             let ts = if c.ts > 0 { c.ts } else { s.modified };
             started = started.min(ts);
             updated = updated.max(ts);
-            let model = c.model_name
+            let model = c
+                .model_name
                 .or_else(|| calls.names.get(&c.model).cloned())
-                .unwrap_or_else(|| if c.model == 0 {
-                    "unknown Antigravity model".to_string()
-                } else {
-                    format!("Antigravity model #{}", c.model)
+                .or_else(|| (c.model == 0).then(|| sole_model.clone()).flatten())
+                .unwrap_or_else(|| {
+                    if c.model == 0 {
+                        "unknown Antigravity model".to_string()
+                    } else {
+                        format!("Antigravity model #{}", c.model)
+                    }
                 });
             per.entry((local_day(ts), model)).or_default().add(&c.usage);
         }
@@ -557,5 +587,43 @@ mod tests {
             (u.input, u.output, u.cache_read, u.reasoning),
             (100, 60, 900, 40)
         );
+    }
+
+    #[test]
+    fn deduplicates_unkeyed_steps_against_gen_metadata() {
+        let mut calls = super::Calls::default();
+        let u = crate::model::Usage {
+            input: 29_783,
+            output: 646,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: 0,
+            reasoning: 503,
+        };
+        calls.add(
+            None,
+            super::Call {
+                ts: 1_790_000_000,
+                model: 0,
+                model_name: None,
+                usage: u,
+            },
+            false,
+        );
+        calls.add(
+            None,
+            super::Call {
+                ts: 0,
+                model: 326,
+                model_name: Some("gemini-3.8-flash-n".to_string()),
+                usage: u,
+            },
+            true,
+        );
+        assert_eq!(calls.by_key.len(), 1);
+        let only = calls.by_key.values().next().unwrap();
+        assert_eq!(only.ts, 1_790_000_000);
+        assert_eq!(only.model, 326);
+        assert_eq!(only.model_name.as_deref(), Some("gemini-3.8-flash-n"));
     }
 }

@@ -258,6 +258,14 @@ impl App {
                 self.export_open = true;
                 self.invalidate();
             }
+            key::Left if !editing && self.range.steppable() => {
+                self.range_offset -= 1;
+                self.changed();
+            }
+            key::Right if !editing && self.range.steppable() && self.range_offset < 0 => {
+                self.range_offset = (self.range_offset + 1).min(0);
+                self.changed();
+            }
             k @ (key::Page_Up | key::Page_Down | key::Home | key::End) if !editing => {
                 let page = self.client.1 - self.header_h() - self.p(60);
                 let target = match k {

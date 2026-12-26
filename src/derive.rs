@@ -8,19 +8,22 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RangeKind {
-    Y1,
-    M6,
-    M3,
-    M2,
+    D1,
+    W1,
     M1,
+    #[serde(alias = "M2")]
+    M3,
+    M6,
+    Y1,
     All,
     Custom,
 }
 
 impl RangeKind {
-    pub const ALL: [RangeKind; 7] = [
+    pub const ALL: [RangeKind; 8] = [
+        RangeKind::D1,
+        RangeKind::W1,
         RangeKind::M1,
-        RangeKind::M2,
         RangeKind::M3,
         RangeKind::M6,
         RangeKind::Y1,
@@ -30,11 +33,12 @@ impl RangeKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            RangeKind::Y1 => "1Y",
-            RangeKind::M6 => "6M",
-            RangeKind::M3 => "3M",
-            RangeKind::M2 => "2M",
+            RangeKind::D1 => "1D",
+            RangeKind::W1 => "1W",
             RangeKind::M1 => "1M",
+            RangeKind::M3 => "3M",
+            RangeKind::M6 => "6M",
+            RangeKind::Y1 => "1Y",
             RangeKind::All => "All",
             RangeKind::Custom => "Custom",
         }
@@ -42,22 +46,58 @@ impl RangeKind {
 
     pub fn long(self) -> &'static str {
         match self {
-            RangeKind::Y1 => "Last 12 months",
-            RangeKind::M6 => "Last 6 months",
-            RangeKind::M3 => "Last 3 months",
-            RangeKind::M2 => "Last 2 months",
+            RangeKind::D1 => "Today",
+            RangeKind::W1 => "This week",
             RangeKind::M1 => "Last 30 days",
+            RangeKind::M3 => "Last 3 months",
+            RangeKind::M6 => "Last 6 months",
+            RangeKind::Y1 => "Last 12 months",
             RangeKind::All => "All time",
             RangeKind::Custom => "Custom range",
         }
     }
 
+    pub fn steppable(self) -> bool {
+        matches!(self, RangeKind::D1 | RangeKind::W1)
+    }
+
+    pub fn subtitle(self, offset: i32, from: i32, to: i32) -> String {
+        let offset = offset.min(0);
+        match self {
+            RangeKind::D1 => match offset {
+                0 => format!("Today · {}", crate::time::fmt_day(from)),
+                -1 => format!("Yesterday · {}", crate::time::fmt_day(from)),
+                _ => crate::time::fmt_day(from),
+            },
+            RangeKind::W1 => {
+                let range = format!(
+                    "{} – {}",
+                    crate::time::fmt_day(from),
+                    crate::time::fmt_day(to)
+                );
+                match offset {
+                    0 => format!("This week · {range}"),
+                    -1 => format!("Last week · {range}"),
+                    _ => format!("Week of {} · {range}", crate::time::fmt_day_short(from)),
+                }
+            }
+            _ if from == to => format!("{} · {}", self.long(), crate::time::fmt_day(from)),
+            _ => format!(
+                "{} · {} – {}",
+                self.long(),
+                crate::time::fmt_day(from),
+                crate::time::fmt_day(to)
+            ),
+        }
+    }
+
     pub fn days(self) -> Option<i32> {
         match self {
+            RangeKind::D1 => Some(1),
+            RangeKind::W1 => Some(7),
             RangeKind::Y1 => Some(365),
             RangeKind::M6 => Some(182),
             RangeKind::M3 => Some(91),
-            RangeKind::M2 => Some(61),
             RangeKind::M1 => Some(30),
             RangeKind::All | RangeKind::Custom => None,
         }
@@ -72,7 +112,29 @@ impl RangeKind {
 
 /// Inclusive local-day bounds. "All" starts at the oldest activity.
 pub fn bounds(kind: RangeKind, custom: (i32, i32), today: i32, sessions: &[Session]) -> (i32, i32) {
+    bounds_with_offset(kind, 0, custom, today, sessions)
+}
+
+/// Inclusive local-day bounds with an optional week/day offset (`<= 0`).
+pub fn bounds_with_offset(
+    kind: RangeKind,
+    offset: i32,
+    custom: (i32, i32),
+    today: i32,
+    sessions: &[Session],
+) -> (i32, i32) {
+    let offset = offset.min(0);
     match kind {
+        RangeKind::D1 => {
+            let day = today + offset;
+            (day, day)
+        }
+        RangeKind::W1 => {
+            // 1970-01-01 (day 0) was a Thursday, so (day + 3) mod 7 gives Mon=0..Sun=6.
+            let dow = (today + 3).rem_euclid(7);
+            let monday = today - dow + offset * 7;
+            (monday, monday + 6)
+        }
         RangeKind::Custom => (custom.0.min(custom.1), custom.0.max(custom.1)),
         RangeKind::All => {
             let first = sessions
@@ -418,5 +480,31 @@ mod tests {
         assert!((d.cost - 3.0).abs() < 1e-9);
         assert_eq!(d.active_days, 2);
         assert_eq!(s[d.rows[0].idx].title, "t105");
+    }
+
+    #[test]
+    fn day_and_week_bounds_step_backward_and_omit_2m() {
+        // 2026-12-26 is a Saturday; Monday of that week is 2026-12-21, Sunday is 2026-12-27.
+        let sat = crate::time::parse_ymd("2026-12-26").unwrap();
+        let mon = crate::time::parse_ymd("2026-12-21").unwrap();
+        let sun = crate::time::parse_ymd("2026-12-27").unwrap();
+        assert_eq!(bounds_with_offset(RangeKind::W1, 0, (0, 0), sat, &[]), (mon, sun));
+        assert_eq!(
+            bounds_with_offset(RangeKind::W1, -1, (0, 0), sat, &[]),
+            (mon - 7, sun - 7)
+        );
+        assert_eq!(bounds_with_offset(RangeKind::D1, 0, (0, 0), sat, &[]), (sat, sat));
+        assert_eq!(
+            bounds_with_offset(RangeKind::D1, -1, (0, 0), sat, &[]),
+            (sat - 1, sat - 1)
+        );
+        // Future offsets clamp to 0.
+        assert_eq!(bounds_with_offset(RangeKind::W1, 3, (0, 0), sat, &[]), (mon, sun));
+        assert_eq!(RangeKind::parse("2m"), None);
+        assert_eq!(RangeKind::parse("1d"), Some(RangeKind::D1));
+        assert_eq!(RangeKind::parse("1w"), Some(RangeKind::W1));
+        // Legacy saved settings with "M2" deserialize cleanly to M3.
+        let migrated: RangeKind = serde_json::from_str("\"M2\"").unwrap();
+        assert_eq!(migrated, RangeKind::M3);
     }
 }
