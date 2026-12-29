@@ -456,6 +456,65 @@ pub fn sort_rows(rows: &mut [Row], sessions: &[Session], sort: SortKey, desc: bo
     });
 }
 
+// Zero means the unfiltered view, including providers discovered on refresh.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Agents(u16);
+impl Agents {
+    pub fn only(p: Provider) -> Self {
+        Self(1 << p.index())
+    }
+    pub fn google() -> Self {
+        Self(
+            Self::only(Provider::GeminiCli).0
+                | Self::only(Provider::AntigravityCli).0
+                | Self::only(Provider::Antigravity).0,
+        )
+    }
+    pub fn includes(self, p: Provider) -> bool {
+        self.0 == 0 || self.0 & Self::only(p).0 != 0
+    }
+    pub fn selected(self, group: Self) -> bool {
+        if group.0 == 0 {
+            self.0 == 0
+        } else {
+            self.0 & group.0 == group.0
+        }
+    }
+    pub fn toggle(&mut self, group: Self) {
+        if group.0 == 0 {
+            self.0 = 0;
+        } else if self.selected(group) {
+            self.0 &= !group.0;
+        } else {
+            self.0 |= group.0;
+        }
+    }
+    pub fn title(self) -> String {
+        if self.0 == 0 {
+            return "All agents".into();
+        }
+        let mut labels = Vec::new();
+        for p in Provider::ALL {
+            if self.includes(p) {
+                if self.selected(Self::google()) && Self::google().includes(p) {
+                    if p == Provider::Antigravity {
+                        labels.push("Google");
+                    }
+                } else {
+                    labels.push(p.label());
+                }
+            }
+        }
+        labels.join(" + ")
+    }
+}
+impl Derived {
+    pub fn coverage(&self) -> Option<f64> {
+        let t = self.total.total();
+        (t != 0).then(|| 100.0 * t.saturating_sub(self.unpriced_tokens) as f64 / t as f64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,64 +653,5 @@ mod tests {
         // Legacy saved settings with "M2" deserialize cleanly to M3.
         let migrated: RangeKind = serde_json::from_str("\"M2\"").unwrap();
         assert_eq!(migrated, RangeKind::M3);
-    }
-}
-
-// Zero means the unfiltered view, including providers discovered on refresh.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct Agents(u16);
-impl Agents {
-    pub fn only(p: Provider) -> Self {
-        Self(1 << p.index())
-    }
-    pub fn google() -> Self {
-        Self(
-            Self::only(Provider::GeminiCli).0
-                | Self::only(Provider::AntigravityCli).0
-                | Self::only(Provider::Antigravity).0,
-        )
-    }
-    pub fn includes(self, p: Provider) -> bool {
-        self.0 == 0 || self.0 & Self::only(p).0 != 0
-    }
-    pub fn selected(self, group: Self) -> bool {
-        if group.0 == 0 {
-            self.0 == 0
-        } else {
-            self.0 & group.0 == group.0
-        }
-    }
-    pub fn toggle(&mut self, group: Self) {
-        if group.0 == 0 {
-            self.0 = 0;
-        } else if self.selected(group) {
-            self.0 &= !group.0;
-        } else {
-            self.0 |= group.0;
-        }
-    }
-    pub fn title(self) -> String {
-        if self.0 == 0 {
-            return "All agents".into();
-        }
-        let mut labels = Vec::new();
-        for p in Provider::ALL {
-            if self.includes(p) {
-                if self.selected(Self::google()) && Self::google().includes(p) {
-                    if p == Provider::Antigravity {
-                        labels.push("Google");
-                    }
-                } else {
-                    labels.push(p.label());
-                }
-            }
-        }
-        labels.join(" + ")
-    }
-}
-impl Derived {
-    pub fn coverage(&self) -> Option<f64> {
-        let t = self.total.total();
-        (t != 0).then(|| 100.0 * t.saturating_sub(self.unpriced_tokens) as f64 / t as f64)
     }
 }

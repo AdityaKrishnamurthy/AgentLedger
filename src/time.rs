@@ -203,11 +203,11 @@ mod tests {
             Some("2026-12-11")
         );
     }
-}
 
-#[test]
-fn calendar_validation() {
-    assert!(parse_ymd("2025-02-29").is_none());
-    assert!(parse_ymd("2024-02-29").is_some());
-    assert!(parse_ymd("2026-04-31").is_none());
+    #[test]
+    fn calendar_validation() {
+        assert!(parse_ymd("2025-02-29").is_none());
+        assert!(parse_ymd("2024-02-29").is_some());
+        assert!(parse_ymd("2026-04-31").is_none());
+    }
 }

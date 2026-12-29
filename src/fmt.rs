@@ -61,23 +61,6 @@ pub fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", group(n as u64), if n == 1 { one } else { many })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats() {
-        assert_eq!(tokens(940), "940");
-        assert_eq!(tokens(48_230_000), "48.2M");
-        assert_eq!(tokens(1_234_000_000), "1.23B");
-        assert_eq!(cost(182.4), "$182.40");
-        assert_eq!(cost(12_345.6), "$12,346");
-        assert_eq!(cost(0.004), "<$0.01");
-        assert_eq!(bytes(1_500_000), "1.4 MB");
-        assert_eq!(plural(1, "session", "sessions"), "1 session");
-    }
-}
-
 /// A readable model name: `claude-opus-5-5` → `Claude Opus 5.5`,
 /// `gemini-3.8-flash-exp-a` → `Gemini 3.8 Flash Exp A`, `gpt-6.2-sol` →
 /// `GPT-6.2 Sol`. Raw ids stay in exports and tooltips.
@@ -126,6 +109,23 @@ pub fn model(id: &str) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats() {
+        assert_eq!(tokens(940), "940");
+        assert_eq!(tokens(48_230_000), "48.2M");
+        assert_eq!(tokens(1_234_000_000), "1.23B");
+        assert_eq!(cost(182.4), "$182.40");
+        assert_eq!(cost(12_345.6), "$12,346");
+        assert_eq!(cost(0.004), "<$0.01");
+        assert_eq!(bytes(1_500_000), "1.4 MB");
+        assert_eq!(plural(1, "session", "sessions"), "1 session");
+    }
 }
 
 #[cfg(test)]
