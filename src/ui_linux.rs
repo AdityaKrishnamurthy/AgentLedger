@@ -355,12 +355,15 @@ fn run_deferred(window: &gtk::Window, deferred: Deferred) {
             ]);
             dialog.set_current_name("agent-sessions.csv");
             dialog.set_do_overwrite_confirmation(true);
-            if dialog.run() == gtk::ResponseType::Accept {
-                if let Some(path) = dialog.filename() {
-                    with_app(|app| app.save_csv(&path));
-                }
-            }
+            let path = if dialog.run() == gtk::ResponseType::Accept {
+                dialog.filename()
+            } else {
+                None
+            };
             dialog.close();
+            if let Some(path) = path {
+                with_app(|app| app.save_csv(&path));
+            }
         }
         Deferred::Export => {
             let dialog = gtk::FileChooserDialog::new(

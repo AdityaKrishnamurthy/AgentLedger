@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashSet;
+#[cfg(target_os = "windows")]
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
