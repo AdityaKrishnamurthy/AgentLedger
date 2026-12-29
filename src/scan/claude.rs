@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 pub fn jobs(home: &Path, out: &mut Vec<Job>) {
     let config = home.join(".claude");
-    #[cfg(target_os = "linux")]
-    let config = super::agent_home("CLAUDE_CONFIG_DIR", config);
+    let config = super::source("claude_home")
+        .unwrap_or_else(|| super::agent_home("CLAUDE_CONFIG_DIR", config));
     let Ok(projects) = fs::read_dir(config.join("projects")) else {
         return;
     };
@@ -298,7 +298,7 @@ pub(crate) fn prompt_text(raw: &RawValue) -> Option<String> {
 pub fn client_name(entrypoint: &str) -> String {
     match entrypoint {
         "cli" => "Claude Code CLI".into(),
-        "t3-code" => "T3 Code".into(),
+        "t3-code" | "t3" | "t3code" => "T3 Code".into(),
         "claude-vscode" => "Claude Code · VS Code".into(),
         "claude-desktop" => "Claude Desktop".into(),
         e if e.starts_with("sdk") => "Agent SDK".into(),
@@ -310,6 +310,9 @@ pub fn client_name(entrypoint: &str) -> String {
 pub fn parse(job: &Job) -> Option<Session> {
     let main = &job.files[0];
     let sid = main.file_stem()?.to_string_lossy().into_owned();
+    if !super::valid_id(&sid) {
+        return None;
+    }
     let mut st = State::default();
     for (i, f) in job.files.iter().enumerate() {
         for_each_line(f, |l| st.line(l, i == 0));

@@ -142,7 +142,7 @@ pub fn parse(job: &Job) -> Option<Session> {
     let mut bytes = job.stamp.size;
     if let (Some(id), Some(proj)) = (&chat.session_id, job.key.parent().and_then(Path::parent)) {
         let side = proj.join(id);
-        if side.is_dir() {
+        if super::valid_id(id) && side.is_dir() {
             bytes += super::dir_size(&side);
             paths.push(side);
         }

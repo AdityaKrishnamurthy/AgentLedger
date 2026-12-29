@@ -2,6 +2,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod canvas;
+mod cleanup;
 mod cli;
 mod derive;
 mod export;
@@ -9,6 +10,7 @@ mod fmt;
 mod icon;
 mod model;
 mod pricing;
+mod report;
 mod scan;
 #[cfg(target_os = "windows")]
 mod setup;
@@ -38,13 +40,17 @@ fn main() {
         setup::uninstall(args.iter().any(|a| a == "--quiet"), &store::dir());
         return;
     }
-    if args
-        .iter()
-        .skip(1)
-        .any(|a| a == "--json" || a == "--card" || a == "--help" || a == "-h")
-    {
-        cli::run(&args);
+    if args.len() > 1 {
+        let result = cli::run(&args);
+        #[cfg(windows)]
+        text::shutdown();
+        if let Err(e) = result {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     } else {
         ui::run();
+        #[cfg(windows)]
+        text::shutdown();
     }
 }

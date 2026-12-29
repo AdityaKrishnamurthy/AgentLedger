@@ -13,6 +13,7 @@ const HELP: &str =
 Usage:
   agent-ledger                      open the window
   agent-ledger --json [options]     print a JSON summary and exit
+  agent-ledger --csv FILE.csv       export sessions and exit
   agent-ledger --card FILE.png [options]
                                     save the shareable usage card and exit
 
@@ -31,31 +32,79 @@ fn attach_console() {
     }
 }
 
-pub fn run(args: &[String]) {
+fn options(args: &[String]) -> Result<(RangeKind, (i32, i32)), String> {
+    let mut args = args.iter().skip(1);
+    let (mut from, mut to, mut kind) = (None, None, None);
+    let mut mode = None;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(flag) = args.next() {
+        if !seen.insert(flag) {
+            return Err(format!("Repeated option {flag}"));
+        }
+        let mut value = || {
+            args.next()
+                .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                .ok_or_else(|| format!("Missing value for {flag}"))
+        };
+        match flag.as_str() {
+            "--range" => {
+                kind = Some(
+                    RangeKind::parse(value()?)
+                        .filter(|k| *k != RangeKind::Custom)
+                        .ok_or("Invalid --range")?,
+                )
+            }
+            "--from" | "--to" => {
+                let d = parse_ymd(value()?).ok_or_else(|| format!("Invalid date for {flag}"))?;
+                if flag == "--from" {
+                    from = Some(d)
+                } else {
+                    to = Some(d)
+                }
+            }
+            "--json" | "--card" | "--csv" => {
+                if mode.replace(flag.as_str()).is_some() {
+                    return Err("Choose one output mode".into());
+                }
+                if flag != "--json" {
+                    value()?;
+                }
+            }
+            "--no-cost" | "--no-models" => {}
+            _ => return Err(format!("Unknown argument {flag}")),
+        }
+    }
+    if mode.is_none() {
+        return Err("Specify --json, --csv or --card".into());
+    }
+    if mode != Some("--card")
+        && seen
+            .iter()
+            .any(|s| matches!(s.as_str(), "--no-cost" | "--no-models"))
+    {
+        return Err("Card options require --card".into());
+    }
+    match (from, to, kind) {
+        (Some(a), Some(b), None) if a <= b => Ok((RangeKind::Custom, (a, b))),
+        (None, None, k) => Ok((k.unwrap_or(RangeKind::M3), (0, 0))),
+        _ => Err("Use --range or an ordered pair of --from and --to dates".into()),
+    }
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     attach_console();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{HELP}");
-        return;
+        return Ok(());
     }
     let value = |flag: &str| {
         args.iter()
             .position(|a| a == flag)
             .and_then(|i| args.get(i + 1))
     };
-    let mut kind = value("--range")
-        .and_then(|r| RangeKind::parse(r))
-        .unwrap_or(RangeKind::M3);
+    let (kind, custom) = options(args)?;
     let t = today();
-    let mut custom = (t - 29, t);
-    if let (Some(a), Some(b)) = (
-        value("--from").and_then(|s| parse_ymd(s)),
-        value("--to").and_then(|s| parse_ymd(s)),
-    ) {
-        kind = RangeKind::Custom;
-        custom = (a, b);
-    }
-
     let scan = scan_all();
     let (from, to) = bounds(kind, custom, t, &scan.sessions);
     let d = derive(
@@ -63,13 +112,16 @@ pub fn run(args: &[String]) {
         &Filter {
             from,
             to,
-            provider: None,
+            agents: Default::default(),
             client: None,
             query: "",
             sort: SortKey::Tokens,
             desc: true,
         },
     );
+    if let Some(path) = value("--csv") {
+        return crate::report::save(path.as_ref(), &d, &scan.sessions);
+    }
     if let Some(path) = value("--card") {
         let cost = !args.iter().any(|a| a == "--no-cost");
         let models = !args.iter().any(|a| a == "--no-models");
@@ -83,9 +135,9 @@ pub fn run(args: &[String]) {
         );
         match crate::export::save(std::path::Path::new(path), &card, None) {
             Ok(()) => println!("Saved {path}"),
-            Err(e) => eprintln!("Couldn't save {path}: {e}"),
+            Err(e) => return Err(format!("Couldn't save {path}: {e}")),
         }
-        return;
+        return Ok(());
     }
     let mut clients = std::collections::BTreeMap::<&str, (u64, f64)>::new();
     for row in &d.rows {
@@ -108,6 +160,7 @@ pub fn run(args: &[String]) {
             "tool_reported_cost_usd": (d.reported_cost * 100.0).round() / 100.0,
             "list_price_estimate_usd": ((d.cost - d.reported_cost).max(0.0) * 100.0).round() / 100.0,
             "unpriced_tokens": d.unpriced_tokens,
+            "pricing_coverage_percent": d.coverage(),
             "bytes": d.bytes,
             "active_days": d.active_days,
         },
@@ -130,4 +183,28 @@ pub fn run(args: &[String]) {
         })).collect::<Vec<_>>(),
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    Ok(())
+}
+
+#[test]
+fn validate_cli() {
+    let parse = |args: &str| {
+        options(
+            &args
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        )
+    };
+    for args in [
+        "al --json --range 2m",
+        "al --card",
+        "al --json --from 2026-01-01",
+        "al --json --from 2026-01-02 --to 2026-01-01",
+        "al --csv --range 1w",
+        "al --json --range custom",
+    ] {
+        assert!(parse(args).is_err(), "{args}");
+    }
+    assert!(parse("al --csv report.csv --range 1w").is_ok());
 }

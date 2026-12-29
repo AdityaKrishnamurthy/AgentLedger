@@ -47,6 +47,9 @@ struct MainAgentState {
 }
 
 fn project_roots(home: &Path) -> Vec<PathBuf> {
+    if let Some(dir) = super::source("freebuff_projects") {
+        return vec![dir];
+    }
     let mut roots = Vec::new();
     let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
         if p.is_dir() && !list.contains(&p) {

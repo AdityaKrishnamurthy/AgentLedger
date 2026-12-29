@@ -1,7 +1,6 @@
-//! Dates without a date library: ISO-8601 parsing, local calendar days and
+//! Dates: ISO-8601 parsing, local calendar days and
 //! short human formats.
 
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MONTHS: [&str; 12] = [
@@ -49,7 +48,11 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     if y < 2000 || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
         return None;
     }
-    let mut secs = days_from_civil(y, mo as u32, d as u32) * 86_400;
+    let day = days_from_civil(y, mo as u32, d as u32);
+    if civil_from_days(day) != (y, mo as u32, d as u32) {
+        return None;
+    }
+    let mut secs = day * 86_400;
     if b.len() >= 19 && (b[10] == b'T' || b[10] == b' ') {
         secs += num(&b[11..13])? * 3600 + num(&b[14..16])? * 60 + num(&b[17..19])?;
         let mut i = 19;
@@ -80,48 +83,43 @@ pub fn system_time(t: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
-/// Seconds east of UTC right now.
-#[cfg(target_os = "windows")]
-pub fn local_offset() -> i64 {
-    static OFF: OnceLock<i64> = OnceLock::new();
-    *OFF.get_or_init(|| {
-        use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-        // SAFETY: The Windows timezone structure permits all-zero initialization.
-        let mut tz: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: tz is writable storage for a complete timezone structure.
-        let id = unsafe { GetTimeZoneInformation(&mut tz) };
-        let mut bias = tz.Bias as i64;
-        if id == 2 {
-            bias += tz.DaylightBias as i64;
-        }
-        -bias * 60
-    })
-}
-
-#[cfg(target_os = "linux")]
-pub fn local_offset() -> i64 {
-    static OFF: OnceLock<i64> = OnceLock::new();
-    *OFF.get_or_init(|| {
-        let Ok(timestamp) = libc::time_t::try_from(i128::from(now())) else {
-            return 0;
-        };
-        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
-        // SAFETY: Both pointers are valid for localtime_r, and a non-null
-        // result means it initialized the output.
-        unsafe {
-            if libc::localtime_r(&timestamp, local.as_mut_ptr()).is_null() {
-                0
-            } else {
-                #[allow(clippy::useless_conversion, reason = "tm_gmtoff is narrower on some Linux targets")]
-                let offset: i64 = local.assume_init().tm_gmtoff.into();
-                offset
-            }
-        }
-    })
+fn local_offset(unix: i64) -> i64 {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|t| i64::from(t.with_timezone(&chrono::Local).offset().local_minus_utc()))
+        .unwrap_or_default()
 }
 
 pub fn local_day(unix: i64) -> i32 {
-    (unix + local_offset()).div_euclid(86_400) as i32
+    (unix + local_offset(unix)).div_euclid(86_400) as i32
+}
+
+// Persist the zone identity with the day buckets. A move between two zones
+// with the same current offset can still change historical dates.
+pub fn zone_key() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Time::{
+            GetDynamicTimeZoneInformation, DYNAMIC_TIME_ZONE_INFORMATION,
+        };
+        // SAFETY: the output buffer is a writable timezone structure.
+        let mut zone: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+        unsafe { GetDynamicTimeZoneInformation(&mut zone) };
+        format!(
+            "{}:{}:{}",
+            String::from_utf16_lossy(&zone.TimeZoneKeyName).trim_end_matches(char::from(0)),
+            zone.Bias,
+            zone.DynamicDaylightTimeDisabled
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "{:?}:{:?}:{:?}",
+            std::env::var_os("TZ"),
+            std::fs::canonicalize("/etc/localtime"),
+            std::fs::metadata("/etc/localtime").and_then(|m| m.modified())
+        )
+    }
 }
 
 pub fn today() -> i32 {
@@ -152,7 +150,7 @@ pub fn parse_ymd(s: &str) -> Option<i32> {
 }
 
 pub fn fmt_datetime(unix: i64) -> String {
-    let local = unix + local_offset();
+    let local = unix + local_offset(unix);
     let day = local.div_euclid(86_400) as i32;
     let sec = local.rem_euclid(86_400);
     format!("{}, {:02}:{:02}", fmt_day(day), sec / 3600, sec % 3600 / 60)
@@ -205,4 +203,11 @@ mod tests {
             Some("2026-12-11")
         );
     }
+}
+
+#[test]
+fn calendar_validation() {
+    assert!(parse_ymd("2025-02-29").is_none());
+    assert!(parse_ymd("2024-02-29").is_some());
+    assert!(parse_ymd("2026-04-31").is_none());
 }

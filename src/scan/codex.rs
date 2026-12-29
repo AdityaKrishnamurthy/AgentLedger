@@ -19,7 +19,12 @@ fn codex_dirs(home: &Path) -> Vec<PathBuf> {
     if !dirs.contains(&configured) {
         dirs.push(configured);
     }
-    let wrappers = home.join(".t3/userdata/providers/codex");
+    if let Some(root) = super::source("codex_home") {
+        dirs.push(root);
+    }
+    let wrappers = super::source("t3_home")
+        .unwrap_or_else(|| home.join(".t3"))
+        .join("userdata/providers/codex");
     if let Ok(entries) = std::fs::read_dir(wrappers) {
         dirs.extend(entries.flatten().map(|entry| entry.path().join("shadow")));
     }
@@ -61,6 +66,10 @@ pub fn deduplicate(sessions: &mut Vec<Session>) {
                 };
                 if quality(&session) > quality(kept) {
                     std::mem::swap(kept, &mut session);
+                }
+                kept.updated = kept.updated.max(session.updated);
+                if session.client == "T3 Code" {
+                    kept.client = session.client;
                 }
                 for path in session.paths {
                     if !kept.paths.contains(&path) {
@@ -265,7 +274,12 @@ pub fn client_name(originator: &str) -> String {
         "T3 Code".into()
     } else if o.contains("vscode") {
         "Codex · VS Code".into()
-    } else if o.contains("desktop") || o == "codex app" {
+    } else if o.contains("desktop")
+        || matches!(
+            o.as_str(),
+            "codex app" | "codex_app" | "codex-app" | "chatgpt" | "chatgpt-app"
+        )
+    {
         "Codex app".into()
     } else if o.contains("exec") {
         "Codex exec".into()
@@ -306,6 +320,7 @@ pub fn parse(job: &Job) -> Option<Session> {
     });
     Some(Session {
         provider: Provider::Codex,
+        // T3 mirrors app and CLI rollouts too. The log identifies the actual client.
         client: client_name(st.originator.as_deref().unwrap_or("")),
         id,
         title: st
@@ -360,14 +375,29 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ledger-codex-test-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let mut sessions = Vec::new();
+        let root = root.join("userdata/providers/codex/test/shadow");
+        std::fs::create_dir_all(&root).unwrap();
         for (name, input) in [("shared", 100), ("shadow", 300)] {
             let key = root.join(format!("{name}.jsonl"));
             let lines = [
                 serde_json::json!({"type":"session_meta","payload":{"id":"same","originator":"codex-tui"}}),
                 serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":input}}}}),
             ];
-            std::fs::write(&key, lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")).unwrap();
-            let job = Job { stamp: stamp_of(std::slice::from_ref(&key)), files: vec![key.clone()], key, kind: Kind::Codex };
+            std::fs::write(
+                &key,
+                lines
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+            let job = Job {
+                stamp: stamp_of(std::slice::from_ref(&key)),
+                files: vec![key.clone()],
+                key,
+                kind: Kind::Codex,
+            };
             sessions.push(parse(&job).unwrap());
         }
         deduplicate(&mut sessions);
@@ -376,7 +406,9 @@ mod tests {
                 std::fs::remove_file(path).unwrap();
             }
         }
-        std::fs::remove_dir(root).unwrap();
+        for dir in root.ancestors().take(6) {
+            std::fs::remove_dir(dir).unwrap();
+        }
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].client, "Codex CLI");
         assert_eq!(sessions[0].paths.len(), 2);

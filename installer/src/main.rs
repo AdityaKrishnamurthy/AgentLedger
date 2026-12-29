@@ -9,11 +9,13 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    LoadIconWithScaleDown, TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TDCBF_CANCEL_BUTTON,
-    TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_USE_COMMAND_LINKS, TDF_USE_HICON_MAIN,
+    LoadIconWithScaleDown, TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON,
+    TDCBF_CANCEL_BUTTON, TDCBF_CLOSE_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_USE_COMMAND_LINKS,
+    TDF_USE_HICON_MAIN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, MessageBoxW, HICON, IDRETRY, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_RETRYCANCEL, SM_CXICON,
+    GetSystemMetrics, MessageBoxW, HICON, IDRETRY, MB_ICONERROR, MB_ICONWARNING, MB_OK,
+    MB_RETRYCANCEL, SM_CXICON,
 };
 
 static APP: &[u8] = include_bytes!(env!("APP_EXE"));
@@ -24,7 +26,12 @@ const ID_OPEN: i32 = 101;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let silent = args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "/s" | "/silent" | "--silent"));
+    let silent = args.iter().any(|a| {
+        matches!(
+            a.to_ascii_lowercase().as_str(),
+            "/s" | "/silent" | "--silent"
+        )
+    });
     let dir = setup::install_dir();
     let exe = dir.join(setup::EXE);
     let update = exe.exists() || setup::is_registered();
@@ -40,7 +47,10 @@ fn main() {
 
     if let Err(e) = install(&dir, &exe, desktop, silent) {
         if !silent {
-            message(&format!("Agent Ledger couldn't be installed.\n\n{e}"), MB_OK | MB_ICONERROR);
+            message(
+                &format!("Agent Ledger couldn't be installed.\n\n{e}"),
+                MB_OK | MB_ICONERROR,
+            );
         }
         std::process::exit(1);
     }
@@ -68,7 +78,11 @@ fn install(dir: &Path, exe: &Path, desktop: bool, silent: bool) -> Result<(), St
         }
     }
     if let Some(link) = setup::start_menu_link() {
-        setup::create_shortcut(&link, exe, "Sessions, tokens and API cost for your AI coding agents")?;
+        setup::create_shortcut(
+            &link,
+            exe,
+            "Sessions, tokens and API cost for your AI coding agents",
+        )?;
     }
     match setup::desktop_link() {
         Some(link) if desktop => setup::create_shortcut(&link, exe, "Agent Ledger")?,
@@ -94,7 +108,13 @@ fn icon() -> HICON {
     unsafe {
         let size = GetSystemMetrics(SM_CXICON).max(32);
         // Resource id 1: the group icon written by build-support/winres.rs.
-        LoadIconWithScaleDown(GetModuleHandleW(std::ptr::null()), 1 as _, size, size, &mut h);
+        LoadIconWithScaleDown(
+            GetModuleHandleW(std::ptr::null()),
+            1 as _,
+            size,
+            size,
+            &mut h,
+        );
     }
     h
 }
@@ -111,8 +131,14 @@ struct Dialog {
 
 /// Returns (pressed button, verification box ticked).
 fn show(d: &Dialog) -> (i32, bool) {
-    let btns: Vec<TASKDIALOG_BUTTON> =
-        d.buttons.iter().map(|(id, t)| TASKDIALOG_BUTTON { nButtonID: *id, pszButtonText: t.as_ptr() }).collect();
+    let btns: Vec<TASKDIALOG_BUTTON> = d
+        .buttons
+        .iter()
+        .map(|(id, t)| TASKDIALOG_BUTTON {
+            nButtonID: *id,
+            pszButtonText: t.as_ptr(),
+        })
+        .collect();
     unsafe {
         let mut c: TASKDIALOGCONFIG = std::mem::zeroed();
         c.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
@@ -171,8 +197,14 @@ fn ask_install(dir: &Path, update: bool) -> Option<bool> {
 fn finished(update: bool) -> bool {
     let d = Dialog {
         title: setup::wide("Agent Ledger Setup"),
-        main: setup::wide(if update { "Agent Ledger is up to date" } else { "Agent Ledger is installed" }),
-        content: setup::wide("Find it in the Start menu. It reads your agents' logs each time you open it."),
+        main: setup::wide(if update {
+            "Agent Ledger is up to date"
+        } else {
+            "Agent Ledger is installed"
+        }),
+        content: setup::wide(
+            "Find it in the Start menu. It reads your agents' logs each time you open it.",
+        ),
         footer: setup::wide(""),
         verify: None,
         buttons: vec![(ID_OPEN, setup::wide("Open Agent Ledger"))],

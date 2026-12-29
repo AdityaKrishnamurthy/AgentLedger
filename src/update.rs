@@ -1,7 +1,7 @@
 //! Self-update against GitHub Releases (`AdityaKrishnamurthy/AgentLedger`).
 //! Uses the OS TLS stack (`curl` on Linux, PowerShell `WebClient` on Windows)
 //! so no extra TLS crate is needed, verifies downloads against `SHA256SUMS.txt`
-//! using a built-in SHA-256 implementation, and installs + restarts from
+//! using RustCrypto, and installs + restarts from
 //! inside the running app.
 
 use serde::Deserialize;
@@ -37,7 +37,7 @@ pub struct ReleaseInfo {
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
-    pub sums_url: Option<String>,
+    pub sums_url: String,
     #[cfg_attr(
         target_os = "linux",
         allow(dead_code, reason = "Used by Windows installer self-update.")
@@ -83,14 +83,26 @@ impl UpdateHandle {
     }
 
     pub fn dismiss(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
         if let Ok(mut g) = self.state.lock() {
+            if matches!(
+                *g,
+                UpdateStatus::Restarting
+                    | UpdateStatus::Downloading {
+                        phase: "Installing & restarting…",
+                        ..
+                    }
+            ) {
+                return;
+            }
+            self.cancel.store(true, Ordering::Relaxed);
+            if matches!(*g, UpdateStatus::Downloading { .. }) {
+                return;
+            }
             *g = UpdateStatus::Idle;
         }
     }
 
     pub fn start_check(&self) {
-        self.cancel.store(false, Ordering::Relaxed);
         if let Ok(mut g) = self.state.lock() {
             if matches!(
                 *g,
@@ -98,6 +110,7 @@ impl UpdateHandle {
             ) {
                 return;
             }
+            self.cancel.store(false, Ordering::Relaxed);
             *g = UpdateStatus::Checking;
         }
         let state = Arc::clone(&self.state);
@@ -133,10 +146,12 @@ impl UpdateHandle {
                     }
                 }
                 Err(e) => {
-                    if !cancel.load(Ordering::Relaxed) {
-                        if let Ok(mut g) = state.lock() {
-                            *g = UpdateStatus::Error(e);
-                        }
+                    if let Ok(mut g) = state.lock() {
+                        *g = if cancel.load(Ordering::Relaxed) {
+                            UpdateStatus::Idle
+                        } else {
+                            UpdateStatus::Error(e)
+                        };
                     }
                 }
             },
@@ -219,6 +234,10 @@ fn check_latest() -> Result<Option<ReleaseInfo>, String> {
     let body = http_get_text(RELEASES_API)?;
     let rel: GhRelease =
         serde_json::from_str(&body).map_err(|e| format!("Invalid release response: {e}"))?;
+    release_info(rel)
+}
+
+fn release_info(rel: GhRelease) -> Result<Option<ReleaseInfo>, String> {
     let current = env!("CARGO_PKG_VERSION");
     if !is_newer(&rel.tag_name, current) {
         return Ok(None);
@@ -230,7 +249,8 @@ fn check_latest() -> Result<Option<ReleaseInfo>, String> {
         .assets
         .iter()
         .find(|a| a.name == "SHA256SUMS.txt")
-        .map(|a| a.browser_download_url.clone());
+        .map(|a| a.browser_download_url.clone())
+        .ok_or("Missing SHA256SUMS.txt. Update cancelled.")?;
 
     Ok(Some(ReleaseInfo {
         version,
@@ -265,7 +285,8 @@ fn download_verify_install(
         return Err("Cancelled".to_string());
     }
 
-    if let Some(sums_url) = &info.sums_url {
+    {
+        let sums_url = &info.sums_url;
         if let Ok(mut g) = state.lock() {
             *g = UpdateStatus::Downloading {
                 version: info.version.clone(),
@@ -278,7 +299,12 @@ fn download_verify_install(
         verify_sha256(&asset_path, &sums, &info.asset_name)?;
     }
 
-    if let Ok(mut g) = state.lock() {
+    {
+        let mut g = state.lock().map_err(|_| "Update state unavailable")?;
+        if cancel.load(Ordering::Relaxed) {
+            cleanup_dir(&stage);
+            return Err("Cancelled".into());
+        }
         *g = UpdateStatus::Downloading {
             version: info.version.clone(),
             downloaded: info.asset_size,
@@ -529,81 +555,41 @@ fn verify_sha256(file: &Path, sums_text: &str, asset_name: &str) -> Result<(), S
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(data) {
+        write!(hex, "{byte:02x}").unwrap();
     }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
-
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write;
-        let _ = write!(out, "{word:08x}");
-    }
-    out
+    hex
 }
 
 #[cfg(test)]
 mod tests {
     use super::{is_newer, sha256_hex};
 
+    #[test]
+    fn requires_checksum_manifest() {
+        let rel=serde_json::from_value(serde_json::json!({"tag_name":"v999.1.0","assets":[
+            {"name":"agent-ledger-999.1.0-portable.exe","browser_download_url":"unused","size":1},
+            {"name":format!("agent-ledger-linux-{}.tar.gz",std::env::consts::ARCH),"browser_download_url":"unused","size":1}
+        ]})).unwrap();
+        assert!(super::release_info(rel).unwrap_err().contains("SHA256SUMS"));
+    }
+
+    #[test]
+    fn cancellation_stays_set_while_verifying() {
+        let h = super::UpdateHandle::new();
+        *h.state.lock().unwrap() = super::UpdateStatus::Downloading {
+            version: "1".into(),
+            downloaded: 1,
+            total: 1,
+            phase: "Verifying checksum…",
+        };
+        h.dismiss();
+        h.start_check();
+        assert!(h.cancel.load(super::Ordering::Relaxed));
+    }
     #[test]
     fn semver_comparison() {
         assert!(is_newer("v1.3.0", "1.2.0"));

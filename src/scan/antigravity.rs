@@ -35,12 +35,13 @@ fn homes(home: &Path) -> Vec<Home> {
     let gem = super::gemini_dir(home);
     let mut v = vec![
         Home {
-            dir: gem.join("antigravity"),
+            dir: super::source("antigravity_home").unwrap_or_else(|| gem.join("antigravity")),
             cli: false,
             client: "Antigravity",
         },
         Home {
-            dir: gem.join("antigravity-cli"),
+            dir: super::source("antigravity_cli_home")
+                .unwrap_or_else(|| gem.join("antigravity-cli")),
             cli: true,
             client: "Antigravity CLI",
         },
@@ -50,8 +51,8 @@ fn homes(home: &Path) -> Vec<Home> {
             client: "Antigravity",
         },
     ];
-    let t3 = home
-        .join(".t3")
+    let t3 = super::source("t3_home")
+        .unwrap_or_else(|| home.join(".t3"))
         .join("userdata")
         .join("providers")
         .join("antigravity");
@@ -301,7 +302,16 @@ impl Calls {
                     .flatten();
                 let usage = usage_of(&u);
                 if !usage.is_zero() {
-                    self.add(call_key(&u), Call { ts, model, model_name, usage }, true);
+                    self.add(
+                        call_key(&u),
+                        Call {
+                            ts,
+                            model,
+                            model_name,
+                            usage,
+                        },
+                        true,
+                    );
                 }
             }
         }
@@ -326,7 +336,7 @@ pub fn scan(home: &Path, out: &mut Vec<Session>, notes: &mut Vec<String>) {
             let mut q = st.query([])?;
             while let Some(r) = q.next()? {
                 let id = text(r.get_ref(0)?);
-                if id.is_empty() {
+                if !super::valid_id(&id) {
                     continue;
                 }
                 let e = found.entry(id).or_insert_with(|| Summary::empty(h, 0));

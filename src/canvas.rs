@@ -32,7 +32,12 @@ impl R {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
     pub fn inset(&self, dx: i32, dy: i32) -> R {
-        R::new(self.x + dx, self.y + dy, (self.w - 2 * dx).max(0), (self.h - 2 * dy).max(0))
+        R::new(
+            self.x + dx,
+            self.y + dy,
+            (self.w - 2 * dx).max(0),
+            (self.h - 2 * dy).max(0),
+        )
     }
     pub fn intersect(&self, o: &R) -> R {
         let x = self.x.max(o.x);
@@ -74,7 +79,9 @@ impl Hash {
     }
     #[inline]
     fn u32(&mut self, x: u32) {
-        self.0 = (self.0 ^ x as u64).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(5);
+        self.0 = (self.0 ^ x as u64)
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .rotate_left(5);
     }
     fn str(&mut self, s: &str) {
         for b in s.bytes() {
@@ -189,7 +196,12 @@ impl Canvas {
         if self.zoom == 1 {
             r
         } else {
-            R::new(r.x * self.zoom, r.y * self.zoom, r.w * self.zoom, r.h * self.zoom)
+            R::new(
+                r.x * self.zoom,
+                r.y * self.zoom,
+                r.w * self.zoom,
+                r.h * self.zoom,
+            )
         }
     }
 
@@ -213,7 +225,14 @@ impl Canvas {
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
             let mut bits = std::ptr::null_mut();
-            self.bmp = CreateDIBSection(self.dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            self.bmp = CreateDIBSection(
+                self.dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
             self.px = bits as *mut u32;
             self.old = SelectObject(self.dc, self.bmp);
         }
@@ -235,7 +254,12 @@ impl Canvas {
         self.clip = r.intersect(&self.strip());
         #[cfg(target_os = "windows")]
         unsafe {
-            let rgn = CreateRectRgn(self.clip.x, self.clip.y - self.oy, self.clip.right(), self.clip.bottom() - self.oy);
+            let rgn = CreateRectRgn(
+                self.clip.x,
+                self.clip.y - self.oy,
+                self.clip.right(),
+                self.clip.bottom() - self.oy,
+            );
             SelectClipRgn(self.dc, rgn);
             DeleteObject(rgn);
         }
@@ -265,7 +289,11 @@ impl Canvas {
         #[cfg(target_os = "linux")]
         {
             let p = &mut self.pixels[i];
-            *p = if a >= 256 { c | 0xFF00_0000 } else { mix(*p, c, a) };
+            *p = if a >= 256 {
+                c | 0xFF00_0000
+            } else {
+                mix(*p, c, a)
+            };
         }
     }
 
@@ -311,7 +339,13 @@ impl Canvas {
         let full = ((c >> 24) * 256 + 127) / 255;
         for y in vis.y..vis.bottom() {
             let py = y as f32 + 0.5;
-            let dy = if py < t { t - py } else if py > b { py - b } else { 0.0 };
+            let dy = if py < t {
+                t - py
+            } else if py > b {
+                py - b
+            } else {
+                0.0
+            };
             if dy == 0.0 {
                 // Opaque middle of the row: one slice fill.
                 let (mut x0, mut x1) = (vis.x, vis.right());
@@ -323,8 +357,21 @@ impl Canvas {
                         for x in vis.x..il {
                             let px = x as f32 + 0.5;
                             let dx = if px < l { l - px } else { 0.0 };
-                            let cov = if dx == 0.0 { 1.0 } else { (rad - dx + 0.5).clamp(0.0, 1.0) };
-                            self.put(x, y, c, if cov >= 1.0 { full } else { (cov * ca * 256.0) as u32 });
+                            let cov = if dx == 0.0 {
+                                1.0
+                            } else {
+                                (rad - dx + 0.5).clamp(0.0, 1.0)
+                            };
+                            self.put(
+                                x,
+                                y,
+                                c,
+                                if cov >= 1.0 {
+                                    full
+                                } else {
+                                    (cov * ca * 256.0) as u32
+                                },
+                            );
                         }
                         x0 = ir;
                         x1 = vis.right();
@@ -332,19 +379,53 @@ impl Canvas {
                 }
                 for x in x0..x1 {
                     let px = x as f32 + 0.5;
-                    let dx = if px < l { l - px } else if px > rt { px - rt } else { 0.0 };
-                    let cov = if dx == 0.0 { 1.0 } else { (rad - dx + 0.5).clamp(0.0, 1.0) };
-                    self.put(x, y, c, if cov >= 1.0 { full } else { (cov * ca * 256.0) as u32 });
+                    let dx = if px < l {
+                        l - px
+                    } else if px > rt {
+                        px - rt
+                    } else {
+                        0.0
+                    };
+                    let cov = if dx == 0.0 {
+                        1.0
+                    } else {
+                        (rad - dx + 0.5).clamp(0.0, 1.0)
+                    };
+                    self.put(
+                        x,
+                        y,
+                        c,
+                        if cov >= 1.0 {
+                            full
+                        } else {
+                            (cov * ca * 256.0) as u32
+                        },
+                    );
                 }
                 continue;
             }
             for x in vis.x..vis.right() {
                 let px = x as f32 + 0.5;
-                let dx = if px < l { l - px } else if px > rt { px - rt } else { 0.0 };
+                let dx = if px < l {
+                    l - px
+                } else if px > rt {
+                    px - rt
+                } else {
+                    0.0
+                };
                 let d = (dx * dx + dy * dy).sqrt() - rad;
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov > 0.0 {
-                    self.put(x, y, c, if cov >= 1.0 { full } else { (cov * ca * 256.0) as u32 });
+                    self.put(
+                        x,
+                        y,
+                        c,
+                        if cov >= 1.0 {
+                            full
+                        } else {
+                            (cov * ca * 256.0) as u32
+                        },
+                    );
                 }
             }
         }
@@ -354,7 +435,10 @@ impl Canvas {
     pub fn panel(&mut self, r: R, radius: f32, fill: u32, border: u32) {
         let z = self.zoom;
         self.zoom = 1;
-        let (r, radius) = (R::new(r.x * z, r.y * z, r.w * z, r.h * z), radius * z as f32);
+        let (r, radius) = (
+            R::new(r.x * z, r.y * z, r.w * z, r.h * z),
+            radius * z as f32,
+        );
         self.rrect(r, radius, border);
         self.rrect(r.inset(z, z), (radius - z as f32).max(0.0), fill);
         self.zoom = z;
@@ -386,7 +470,11 @@ impl Canvas {
     }
 
     pub fn circle(&mut self, cx: i32, cy: i32, radius: i32, c: u32) {
-        self.rrect(R::new(cx - radius, cy - radius, radius * 2, radius * 2), radius as f32, c);
+        self.rrect(
+            R::new(cx - radius, cy - radius, radius * 2, radius * 2),
+            radius as f32,
+            c,
+        );
     }
 
     pub fn text(&mut self, s: &str, r: R, font: Font, c: u32, fmt: u32) {
@@ -406,7 +494,18 @@ impl Canvas {
         // background under them, so an unchanged label costs one copy.
         let mut h = Hash::new();
         h.str(s);
-        for x in [font.id(), c, fmt, r.w as u32, r.h as u32, (v.x - r.x) as u32, (v.y - r.y) as u32, v.w as u32, v.h as u32, self.zoom as u32] {
+        for x in [
+            font.id(),
+            c,
+            fmt,
+            r.w as u32,
+            r.h as u32,
+            (v.x - r.x) as u32,
+            (v.y - r.y) as u32,
+            v.w as u32,
+            v.h as u32,
+            self.zoom as u32,
+        ] {
             h.u32(x);
         }
         for y in v.y..v.bottom() {
@@ -471,7 +570,12 @@ impl Canvas {
 
     fn row_slice(&self, y: i32, x: i32, w: i32) -> &[u32] {
         #[cfg(target_os = "windows")]
-        unsafe { std::slice::from_raw_parts(self.px.add(((y - self.oy) * self.stride + x) as usize), w as usize) }
+        unsafe {
+            std::slice::from_raw_parts(
+                self.px.add(((y - self.oy) * self.stride + x) as usize),
+                w as usize,
+            )
+        }
         #[cfg(target_os = "linux")]
         {
             let offset = ((y - self.oy) * self.stride + x) as usize;
@@ -558,7 +662,12 @@ impl Canvas {
             )?
         };
         dst.save()?;
-        dst.rectangle(0.0, f64::from(self.oy), f64::from(self.w), f64::from(self.sh));
+        dst.rectangle(
+            0.0,
+            f64::from(self.oy),
+            f64::from(self.w),
+            f64::from(self.sh),
+        );
         dst.clip();
         let painted = dst
             .set_source_surface(&surface, 0.0, f64::from(self.oy))
@@ -677,7 +786,11 @@ pub fn faces() -> &'static Faces {
         small: "Segoe UI Variable Small",
         text: "Segoe UI Variable Text",
         display: "Segoe UI Variable Display",
-        icons: if crate::text::has_family("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" },
+        icons: if crate::text::has_family("Segoe Fluent Icons") {
+            "Segoe Fluent Icons"
+        } else {
+            "Segoe MDL2 Assets"
+        },
     })
 }
 
@@ -708,7 +821,15 @@ impl Fonts {
             icon: font(15.0 * s, 400, f.icons),
             icon_sm: font(12.0 * s, 400, f.icons),
             #[cfg(target_os = "windows")]
-            edit: gdi_font(14.0 * s, 400, if crate::text::has_family(f.text) { f.text } else { UI_FACE }),
+            edit: gdi_font(
+                14.0 * s,
+                400,
+                if crate::text::has_family(f.text) {
+                    f.text
+                } else {
+                    UI_FACE
+                },
+            ),
         }
     }
 }

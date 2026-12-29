@@ -65,7 +65,14 @@ impl Scratch {
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
             let mut bits = std::ptr::null_mut();
-            let bmp = CreateDIBSection(self.dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let bmp = CreateDIBSection(
+                self.dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
             if bmp.is_null() {
                 return false;
             }
@@ -97,6 +104,12 @@ thread_local! {
     static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
 }
 
+// Release DirectWrite and Direct2D objects while Windows graphics services
+// are still available, before thread-local teardown on process exit.
+pub fn shutdown() {
+    ENGINE.with(|slot| slot.borrow_mut().take());
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -115,13 +128,25 @@ impl Engine {
     fn new() -> Option<Engine> {
         unsafe {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
-            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+            let d2d: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
             // Stronger contrast than the default keeps light-on-dark strokes solid.
             let params = dw
-                .CreateCustomRenderingParams(1.8, 1.0, 1.0, DWRITE_PIXEL_GEOMETRY_RGB, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC)
+                .CreateCustomRenderingParams(
+                    1.8,
+                    1.0,
+                    1.0,
+                    DWRITE_PIXEL_GEOMETRY_RGB,
+                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                )
                 .ok();
             Some(Engine {
-                scratch: Scratch { dc: std::ptr::null_mut(), bmp: std::ptr::null_mut(), w: 0, h: 0 },
+                scratch: Scratch {
+                    dc: std::ptr::null_mut(),
+                    bmp: std::ptr::null_mut(),
+                    w: 0,
+                    h: 0,
+                },
                 dw,
                 d2d,
                 rt: None,
@@ -146,7 +171,9 @@ impl Engine {
                 let w = wide(name);
                 let mut idx = 0u32;
                 let mut exists = windows::core::BOOL(0);
-                coll.FindFamilyName(PCWSTR(w.as_ptr()), &mut idx, &mut exists).is_ok() && exists.as_bool()
+                coll.FindFamilyName(PCWSTR(w.as_ptr()), &mut idx, &mut exists)
+                    .is_ok()
+                    && exists.as_bool()
             } else {
                 false
             }
@@ -159,7 +186,10 @@ impl Engine {
         if self.rt.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
                 dpiX: 96.0,
                 dpiY: 96.0,
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
@@ -174,17 +204,32 @@ impl Engine {
         }
         let rt = self.rt.clone()?;
         if self.brush.is_none() {
-            let c = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+            let c = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            };
             self.brush = unsafe { rt.CreateSolidColorBrush(&c, None).ok() };
         }
         Some((rt, self.brush.clone()?))
     }
 
-    fn layout(&self, text: &str, font: Font, w: f32, h: f32, flags: u32) -> Option<IDWriteTextLayout> {
+    fn layout(
+        &self,
+        text: &str,
+        font: Font,
+        w: f32,
+        h: f32,
+        flags: u32,
+    ) -> Option<IDWriteTextLayout> {
         let st = self.styles.get(font.0 as usize)?;
         let s: Vec<u16> = text.encode_utf16().collect();
         unsafe {
-            let l = self.dw.CreateTextLayout(&s, &st.format, w.max(1.0), h.max(1.0)).ok()?;
+            let l = self
+                .dw
+                .CreateTextLayout(&s, &st.format, w.max(1.0), h.max(1.0))
+                .ok()?;
             let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
             let _ = l.SetTextAlignment(if flags & DT_RIGHT != 0 {
                 DWRITE_TEXT_ALIGNMENT_TRAILING
@@ -201,8 +246,16 @@ impl Engine {
             if flags & (DT_END_ELLIPSIS | DT_PATH_ELLIPSIS) != 0 {
                 if let Some(sign) = &st.ellipsis {
                     // Paths keep their last component visible.
-                    let (delimiter, count) = if flags & DT_PATH_ELLIPSIS != 0 { ('\\' as u32, 1) } else { (0, 0) };
-                    let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter, delimiterCount: count };
+                    let (delimiter, count) = if flags & DT_PATH_ELLIPSIS != 0 {
+                        ('\\' as u32, 1)
+                    } else {
+                        (0, 0)
+                    };
+                    let t = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter,
+                        delimiterCount: count,
+                    };
                     let _ = l.SetTrimming(&t, sign);
                 }
             }
@@ -215,7 +268,11 @@ impl Engine {
 /// family is missing (Windows 10 has no Segoe UI Variable).
 pub fn font(px: f32, weight: i32, family: &str) -> Font {
     with(|e| {
-        let fam = if e.has_family(family) { family.to_string() } else { fallback(family).to_string() };
+        let fam = if e.has_family(family) {
+            family.to_string()
+        } else {
+            fallback(family).to_string()
+        };
         let key = (fam.clone(), weight, px.to_bits());
         if let Some(f) = e.by_key.get(&key) {
             return Some(*f);
@@ -272,10 +329,25 @@ pub fn measure(text: &str, font: Font) -> i32 {
 /// Draws `text` into `dc` inside `r`, clipped to `clip` (both in DC pixels).
 /// `color` is 0xAARRGGBB. ClearType needs an opaque destination, which the
 /// canvas always is; `cleartype: false` gives greyscale (for exported images).
-#[allow(clippy::too_many_arguments, reason = "The Windows drawing entry point takes separate bounds, clip, and text attributes.")]
-pub fn draw(dc: *mut core::ffi::c_void, r: (i32, i32, i32, i32), clip: (i32, i32, i32, i32), text: &str, font: Font, color: u32, flags: u32, cleartype: bool) {
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The Windows drawing entry point takes separate bounds, clip, and text attributes."
+)]
+pub fn draw(
+    dc: *mut core::ffi::c_void,
+    r: (i32, i32, i32, i32),
+    clip: (i32, i32, i32, i32),
+    text: &str,
+    font: Font,
+    color: u32,
+    flags: u32,
+    cleartype: bool,
+) {
     let (l, t) = (r.0.max(clip.0), r.1.max(clip.1));
-    let (rr, b) = ((r.0 + r.2).min(clip.0 + clip.2), (r.1 + r.3).min(clip.1 + clip.3));
+    let (rr, b) = (
+        (r.0 + r.2).min(clip.0 + clip.2),
+        (r.1 + r.3).min(clip.1 + clip.3),
+    );
     if rr <= l || b <= t || text.is_empty() {
         return;
     }
@@ -290,13 +362,27 @@ pub fn draw(dc: *mut core::ffi::c_void, r: (i32, i32, i32, i32), clip: (i32, i32
         let (vx, vy, vw, vh) = (l - r.0, t - r.1, rr - l, b - t);
         // Background in, so ClearType blends against what is really there.
         unsafe { BitBlt(sdc, vx, vy, vw, vh, dc as _, l, t, SRCCOPY) };
-        let bound = RECT { left: 0, top: 0, right: r.2, bottom: r.3 };
+        let bound = RECT {
+            left: 0,
+            top: 0,
+            right: r.2,
+            bottom: r.3,
+        };
         let ch = |s: u32| ((color >> s) & 0xFF) as f32 / 255.0;
-        let c = D2D1_COLOR_F { r: ch(16), g: ch(8), b: ch(0), a: ((color >> 24) & 0xFF) as f32 / 255.0 };
+        let c = D2D1_COLOR_F {
+            r: ch(16),
+            g: ch(8),
+            b: ch(0),
+            a: ((color >> 24) & 0xFF) as f32 / 255.0,
+        };
         unsafe {
             rt.BindDC(HDC(sdc as _), &bound).ok()?;
             rt.BeginDraw();
-            rt.SetTextAntialiasMode(if cleartype { D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE } else { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE });
+            rt.SetTextAntialiasMode(if cleartype {
+                D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+            } else {
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+            });
             brush.SetColor(&c);
             let origin = Vector2 { X: 0.0, Y: 0.0 };
             rt.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);

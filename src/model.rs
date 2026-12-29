@@ -41,19 +41,6 @@ impl Provider {
         }
     }
 
-    /// 0xAARRGGBB, tuned to read on the dark background.
-    pub fn color(self) -> u32 {
-        match self {
-            Provider::ClaudeCode => 0xFFE08A5E,
-            Provider::Codex => 0xFF3FBF94,
-            Provider::OpenCode => 0xFFD9B44A,
-            Provider::Freebuff => 0xFF7AD68C,
-            Provider::Antigravity => 0xFFA987F0,
-            Provider::AntigravityCli => 0xFF5E92F0,
-            Provider::GeminiCli => 0xFF4CB8D6,
-        }
-    }
-
     pub fn index(self) -> usize {
         self as usize
     }
@@ -142,13 +129,13 @@ pub struct Session {
     pub db: Option<DbRef>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DbRef {
     /// Rows in each listed `conversation_summaries.db`, keyed by conversation id.
     Antigravity { summaries: Vec<PathBuf> },
     /// Deleted through `opencode session delete <id>`, so OpenCode keeps its
     /// own tables consistent.
-    OpenCode,
+    OpenCode { database: PathBuf },
 }
 
 impl Session {

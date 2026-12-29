@@ -146,7 +146,7 @@ fn has_column(c: &Connection, table: &str, col: &str) -> bool {
 
 fn root(parent: &HashMap<&str, &str>, id: &str) -> String {
     let mut cur = id.to_string();
-    for _ in 0..16 {
+    for _ in 0..parent.len() {
         match parent.get(cur.as_str()) {
             Some(p) => cur = p.to_string(),
             None => break,
@@ -165,6 +165,9 @@ fn has_table(c: &Connection, name: &str) -> bool {
 }
 
 fn db_path(home: &Path) -> Option<PathBuf> {
+    if let Some(path) = super::source("opencode_db") {
+        return Some(path);
+    }
     let data = super::agent_home("XDG_DATA_HOME", home.join(".local/share")).join("opencode");
     if let Some(override_path) = std::env::var_os("OPENCODE_DB").filter(|value| !value.is_empty()) {
         if override_path == ":memory:" {
@@ -280,6 +283,11 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
 
     type DailyUsage = HashMap<(i32, String, bool), (Usage, f64)>;
     let mut buckets: HashMap<String, DailyUsage> = HashMap::new();
+    let mut latest: HashMap<String, i64> = HashMap::new();
+    for row in &rows {
+        let last = latest.entry(root_of(&row.id)).or_default();
+        *last = (*last).max(row.created).max(row.updated);
+    }
     let mut msg_usage_by_sid: HashMap<String, Usage> = HashMap::new();
     let mut msg_cost_by_sid: HashMap<String, f64> = HashMap::new();
     let mut last_model_by_sid: HashMap<String, (String, Option<String>)> = HashMap::new();
@@ -303,6 +311,8 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
             };
             let row_type = r.get::<_, Option<String>>(3).ok().flatten();
             let root = root_of(&sid);
+            let last = latest.entry(root.clone()).or_default();
+            *last = (*last).max(t / 1000);
             *bytes.entry(root.clone()).or_default() += data.len() as u64;
             let Ok(m) = serde_json::from_str::<Msg>(data) else {
                 continue;
@@ -424,13 +434,18 @@ pub fn scan_db(db: &Path) -> Result<Vec<Session>, String> {
             title,
             folder: norm_folder(&r.dir),
             started: r.created,
-            updated: r.updated.max(r.created),
+            updated: latest
+                .get(&r.id)
+                .copied()
+                .unwrap_or(r.updated.max(r.created)),
             bytes: bytes.get(&r.id).copied().unwrap_or(0),
             paths: Vec::new(),
             buckets: b,
             tracks_tokens: true,
             messages: messages.get(&r.id).copied().unwrap_or(0),
-            db: Some(crate::model::DbRef::OpenCode),
+            db: Some(crate::model::DbRef::OpenCode {
+                database: db.to_owned(),
+            }),
         });
     }
     Ok(out)
@@ -454,7 +469,7 @@ mod tests {
              CREATE TABLE message (session_id TEXT, time_created INTEGER, data TEXT);
              CREATE TABLE part (session_id TEXT, data TEXT);
              INSERT INTO session VALUES ('s1', NULL, '/tmp/proj', 'Fix bug', 1792908364000, 1792909154000);
-             INSERT INTO session VALUES ('s2', 's1', '/tmp/proj', 'Subagent', 1792908400000, 1792908500000);
+             INSERT INTO session VALUES ('s2', 's1', '/tmp/proj', 'Subagent', 1792908400000, 1792909500000);
              INSERT INTO message VALUES ('s1', 1792908365000, '{\"role\":\"user\"}');
              INSERT INTO message VALUES ('s2', 1792908405000, '{\"role\":\"assistant\",\"cost\":0.25,\"modelID\":\"claude-sonnet-4\",\"tokens\":{\"input\":100,\"output\":50,\"reasoning\":10,\"cache\":{\"read\":20,\"write\":5}}}');
              INSERT INTO part VALUES ('s1', 'hello');",
@@ -477,7 +492,7 @@ mod tests {
              CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
              CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
              INSERT INTO session_v2 VALUES ('s1', NULL, '/tmp/proj2', '', 1792908364000, 1792909154000);
-             INSERT INTO session_v2 VALUES ('s2', 's1', '/tmp/proj2', 'Child', 1792908400000, 1792908500000);
+             INSERT INTO session_v2 VALUES ('s2', 's1', '/tmp/proj2', 'Child', 1792908400000, 1792909500000);
              INSERT INTO session_message VALUES ('m1', 's1', 'user', 1792908365000, '{}');
              INSERT INTO session_message VALUES ('m2', 's2', 'assistant', 1792908405000, '{\"cost\":0,\"model\":{\"id\":\"deepseek-v4.1-flash-free\",\"providerID\":\"opencode\"},\"tokens\":{\"input\":200,\"output\":40,\"reasoning\":5,\"cache\":{\"read\":1000,\"write\":0}}}');
              INSERT INTO session_part VALUES ('p1', 's1', 'world');",
@@ -486,6 +501,7 @@ mod tests {
 
         let s2 = scan_db(&v2).unwrap();
         assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].updated, 1792909500);
         assert_eq!(s2[0].title, "Untitled session");
         assert_eq!(s2[0].messages, 1);
         assert_eq!(s2[0].buckets.len(), 1);

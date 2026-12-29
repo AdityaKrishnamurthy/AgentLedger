@@ -3,7 +3,11 @@
 
 const TILE: u32 = 0x1F2430;
 /// Gemini blue, Codex green, Claude orange: (left edge, top, colour) as fractions of the size.
-const BARS: [(f32, f32, u32); 3] = [(0.22, 0.52, 0x5E92F0), (0.42, 0.34, 0x3FBF94), (0.62, 0.18, 0xE08A5E)];
+const BARS: [(f32, f32, u32); 3] = [
+    (0.22, 0.52, 0x5E92F0),
+    (0.42, 0.34, 0x3FBF94),
+    (0.62, 0.18, 0xE08A5E),
+];
 
 fn coverage(x: f32, y: f32, l: f32, t: f32, r: f32, b: f32, rad: f32) -> f32 {
     let dx = (l + rad - x).max(x - (r - rad)).max(0.0);

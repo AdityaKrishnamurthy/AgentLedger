@@ -169,7 +169,7 @@ pub enum SortKey {
 pub struct Filter<'a> {
     pub from: i32,
     pub to: i32,
-    pub provider: Option<Provider>,
+    pub agents: Agents,
     pub client: Option<&'a str>,
     pub query: &'a str,
     pub sort: SortKey,
@@ -249,6 +249,7 @@ pub struct Derived {
     pub bars: Vec<Bar>,
     pub bar_days: i32,
     pub active_days: u32,
+    pub daily: Vec<u64>,
     pub untracked: u32,
 }
 
@@ -257,7 +258,11 @@ fn contains_ci(hay: &str, needle_lower: &str) -> bool {
 }
 
 pub fn derive(sessions: &[Session], f: &Filter) -> Derived {
-    let mut d = Derived { from: f.from, to: f.to, ..Default::default() };
+    let mut d = Derived {
+        from: f.from,
+        to: f.to,
+        ..Default::default()
+    };
     let q = f.query.trim().to_lowercase();
     let ndays = (f.to - f.from + 1).max(1);
     d.bar_days = (ndays + 119) / 120;
@@ -265,10 +270,14 @@ pub fn derive(sessions: &[Session], f: &Filter) -> Derived {
     d.bars = (0..nbars)
         .map(|i| {
             let from = f.from + i as i32 * d.bar_days;
-            Bar { from, to: (from + d.bar_days - 1).min(f.to), ..Default::default() }
+            Bar {
+                from,
+                to: (from + d.bar_days - 1).min(f.to),
+                ..Default::default()
+            }
         })
         .collect();
-    let mut active = vec![false; ndays as usize];
+    d.daily = vec![0; ndays as usize];
     let mut clients: HashMap<&str, u32> = HashMap::new();
     let mut models: HashMap<(&str, Provider), ModelAgg> = HashMap::new();
 
@@ -296,7 +305,7 @@ pub fn derive(sessions: &[Session], f: &Filter) -> Derived {
             agg.cost += cost;
             agg.sessions += 1;
         }
-        if f.provider.is_some_and(|p| p != s.provider) {
+        if !f.agents.includes(s.provider) {
             continue;
         }
         *clients.entry(s.client.as_str()).or_default() += 1;
@@ -311,16 +320,22 @@ pub fn derive(sessions: &[Session], f: &Filter) -> Derived {
             d.untracked += 1;
         }
         let mut seen_models: Vec<&str> = Vec::new();
-        for b in s.buckets.iter().filter(|b| b.day >= f.from && b.day <= f.to) {
+        for b in s
+            .buckets
+            .iter()
+            .filter(|b| b.day >= f.from && b.day <= f.to)
+        {
             d.reported_cost += b.reported_cost.unwrap_or(0.0);
-            let m = models.entry((b.model.as_str(), s.provider)).or_insert_with(|| ModelAgg {
-                model: b.model.clone(),
-                provider: s.provider,
-                usage: Usage::default(),
-                cost: 0.0,
-                priced: true,
-                sessions: 0,
-            });
+            let m = models
+                .entry((b.model.as_str(), s.provider))
+                .or_insert_with(|| ModelAgg {
+                    model: b.model.clone(),
+                    provider: s.provider,
+                    usage: Usage::default(),
+                    cost: 0.0,
+                    priced: true,
+                    sessions: 0,
+                });
             m.usage.add(&b.usage);
             match b.cost {
                 Some(c) => m.cost += c,
@@ -339,14 +354,17 @@ pub fn derive(sessions: &[Session], f: &Filter) -> Derived {
             bar.usage.add(&b.usage);
             bar.cost += b.cost.unwrap_or(0.0);
             if !b.usage.is_zero() {
-                active[i] = true;
+                d.daily[i] += b.usage.total();
             }
         }
         d.rows.push(Row { idx, usage, cost });
     }
-    d.active_days = active.iter().filter(|a| **a).count() as u32;
+    d.active_days = d.daily.iter().filter(|a| **a > 0).count() as u32;
 
-    let mut cl: Vec<(String, u32)> = clients.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    let mut cl: Vec<(String, u32)> = clients
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
     cl.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     d.clients = cl;
 
@@ -357,7 +375,11 @@ pub fn derive(sessions: &[Session], f: &Filter) -> Derived {
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(b.usage.total().cmp(&a.usage.total()))
     });
-    d.unpriced_models = ms.iter().filter(|m| !m.priced).map(|m| m.model.clone()).collect();
+    d.unpriced_models = ms
+        .iter()
+        .filter(|m| !m.priced)
+        .map(|m| m.model.clone())
+        .collect();
     d.models = ms;
 
     sort_rows(&mut d.rows, sessions, f.sort, f.desc);
@@ -393,7 +415,9 @@ pub fn derive(sessions: &[Session], f: &Filter) -> Derived {
     d.folders.sort_by(|a, b| {
         use std::cmp::Ordering;
         let o = match sort {
-            SortKey::Name => folder_name(&a.path).to_lowercase().cmp(&folder_name(&b.path).to_lowercase()),
+            SortKey::Name => folder_name(&a.path)
+                .to_lowercase()
+                .cmp(&folder_name(&b.path).to_lowercase()),
             SortKey::Count => a.rows.len().cmp(&b.rows.len()),
             SortKey::Tokens => a.usage.total().cmp(&b.usage.total()),
             SortKey::Cost => a.cost.partial_cmp(&b.cost).unwrap_or(Ordering::Equal),
@@ -451,7 +475,10 @@ mod tests {
             buckets: vec![Bucket {
                 day,
                 model: "m".into(),
-                usage: Usage { input: tokens, ..Default::default() },
+                usage: Usage {
+                    input: tokens,
+                    ..Default::default()
+                },
                 reported_cost: None,
                 cost: Some(cost),
             }],
@@ -462,6 +489,46 @@ mod tests {
     }
 
     #[test]
+    fn multi_agent_and_client_intersection() {
+        let mut data = vec![
+            session(Provider::ClaudeCode, "claude", 105, 10, 1.0),
+            session(Provider::Codex, "codex", 106, 20, 2.0),
+            session(Provider::Codex, "wrapper", 105, 40, 4.0),
+            session(Provider::Antigravity, "app", 103, 80, 8.0),
+            session(Provider::GeminiCli, "gemini", 106, 160, 16.0),
+            session(Provider::AntigravityCli, "cli", 102, 320, 32.0),
+        ];
+        data[0].client = "T3 Code".into();
+        data[2].client = "T3 Code".into();
+        data[1].buckets[0].cost = None;
+        let mut f = Filter {
+            from: 100,
+            to: 250,
+            agents: Agents::only(Provider::ClaudeCode),
+            client: None,
+            query: "",
+            sort: SortKey::Tokens,
+            desc: true,
+        };
+        f.agents.toggle(Agents::only(Provider::Codex));
+        let d = derive(&data, &f);
+        assert_eq!(d.total.total(), 70);
+        assert_eq!(d.daily[5], 50);
+        assert_eq!(d.daily[6], 20);
+        assert_eq!(d.active_days, 2);
+        assert_eq!(d.unpriced_tokens, 20);
+        assert!((d.coverage().unwrap() - 5000.0 / 70.0).abs() < 0.001);
+        f.client = Some("T3 Code");
+        assert_eq!(derive(&data, &f).total.total(), 50);
+        f.client = None;
+        f.agents = Agents::google();
+        assert_eq!(derive(&data, &f).total.total(), 560);
+        f.agents.toggle(Agents::only(Provider::AntigravityCli));
+        assert_eq!(derive(&data, &f).total.total(), 240);
+        f.agents.toggle(Agents::default());
+        assert_eq!(derive(&data, &f).total.total(), 630);
+    }
+    #[test]
     fn filters_by_range_and_agent_and_groups_folders() {
         let s = vec![
             session(Provider::ClaudeCode, "C:\\a", 100, 10, 1.0),
@@ -469,11 +536,23 @@ mod tests {
             session(Provider::Codex, "C:\\b", 105, 40, 4.0),
             session(Provider::Codex, "C:\\b", 50, 80, 8.0),
         ];
-        let f = Filter { from: 100, to: 110, provider: Some(Provider::ClaudeCode), client: None, query: "", sort: SortKey::Tokens, desc: true };
+        let f = Filter {
+            from: 100,
+            to: 110,
+            agents: Agents::only(Provider::ClaudeCode),
+            client: None,
+            query: "",
+            sort: SortKey::Tokens,
+            desc: true,
+        };
         let d = derive(&s, &f);
         assert_eq!(d.rows.len(), 2);
         assert_eq!(d.total.total(), 30);
-        assert_eq!(d.all.usage.total(), 70, "sidebar total ignores the agent filter");
+        assert_eq!(
+            d.all.usage.total(),
+            70,
+            "sidebar total ignores the agent filter"
+        );
         assert_eq!(d.providers[Provider::Codex.index()].sessions, 1);
         assert_eq!(d.folders.len(), 1);
         assert_eq!(d.folders[0].rows.len(), 2);
@@ -488,23 +567,91 @@ mod tests {
         let sat = crate::time::parse_ymd("2026-12-26").unwrap();
         let mon = crate::time::parse_ymd("2026-12-21").unwrap();
         let sun = crate::time::parse_ymd("2026-12-27").unwrap();
-        assert_eq!(bounds_with_offset(RangeKind::W1, 0, (0, 0), sat, &[]), (mon, sun));
+        assert_eq!(
+            bounds_with_offset(RangeKind::W1, 0, (0, 0), sat, &[]),
+            (mon, sun)
+        );
         assert_eq!(
             bounds_with_offset(RangeKind::W1, -1, (0, 0), sat, &[]),
             (mon - 7, sun - 7)
         );
-        assert_eq!(bounds_with_offset(RangeKind::D1, 0, (0, 0), sat, &[]), (sat, sat));
+        assert_eq!(
+            bounds_with_offset(RangeKind::D1, 0, (0, 0), sat, &[]),
+            (sat, sat)
+        );
         assert_eq!(
             bounds_with_offset(RangeKind::D1, -1, (0, 0), sat, &[]),
             (sat - 1, sat - 1)
         );
         // Future offsets clamp to 0.
-        assert_eq!(bounds_with_offset(RangeKind::W1, 3, (0, 0), sat, &[]), (mon, sun));
+        assert_eq!(
+            bounds_with_offset(RangeKind::W1, 3, (0, 0), sat, &[]),
+            (mon, sun)
+        );
         assert_eq!(RangeKind::parse("2m"), None);
         assert_eq!(RangeKind::parse("1d"), Some(RangeKind::D1));
         assert_eq!(RangeKind::parse("1w"), Some(RangeKind::W1));
         // Legacy saved settings with "M2" deserialize cleanly to M3.
         let migrated: RangeKind = serde_json::from_str("\"M2\"").unwrap();
         assert_eq!(migrated, RangeKind::M3);
+    }
+}
+
+// Zero means the unfiltered view, including providers discovered on refresh.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Agents(u16);
+impl Agents {
+    pub fn only(p: Provider) -> Self {
+        Self(1 << p.index())
+    }
+    pub fn google() -> Self {
+        Self(
+            Self::only(Provider::GeminiCli).0
+                | Self::only(Provider::AntigravityCli).0
+                | Self::only(Provider::Antigravity).0,
+        )
+    }
+    pub fn includes(self, p: Provider) -> bool {
+        self.0 == 0 || self.0 & Self::only(p).0 != 0
+    }
+    pub fn selected(self, group: Self) -> bool {
+        if group.0 == 0 {
+            self.0 == 0
+        } else {
+            self.0 & group.0 == group.0
+        }
+    }
+    pub fn toggle(&mut self, group: Self) {
+        if group.0 == 0 {
+            self.0 = 0;
+        } else if self.selected(group) {
+            self.0 &= !group.0;
+        } else {
+            self.0 |= group.0;
+        }
+    }
+    pub fn title(self) -> String {
+        if self.0 == 0 {
+            return "All agents".into();
+        }
+        let mut labels = Vec::new();
+        for p in Provider::ALL {
+            if self.includes(p) {
+                if self.selected(Self::google()) && Self::google().includes(p) {
+                    if p == Provider::Antigravity {
+                        labels.push("Google");
+                    }
+                } else {
+                    labels.push(p.label());
+                }
+            }
+        }
+        labels.join(" + ")
+    }
+}
+impl Derived {
+    pub fn coverage(&self) -> Option<f64> {
+        let t = self.total.total();
+        (t != 0).then(|| 100.0 * t.saturating_sub(self.unpriced_tokens) as f64 / t as f64)
     }
 }

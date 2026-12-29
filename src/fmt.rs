@@ -83,7 +83,10 @@ mod tests {
 /// `GPT-6.2 Sol`. Raw ids stay in exports and tooltips.
 pub fn model(id: &str) -> String {
     let id = id.rsplit('/').next().unwrap_or(id);
-    let parts: Vec<&str> = id.split(['-', '_', ' ']).filter(|p| !p.is_empty()).collect();
+    let parts: Vec<&str> = id
+        .split(['-', '_', ' '])
+        .filter(|p| !p.is_empty())
+        .collect();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < parts.len() {
@@ -130,11 +133,23 @@ mod model_tests {
     #[test]
     fn prettifies_model_ids() {
         assert_eq!(super::model("claude-opus-5-5"), "Claude Opus 5.5");
-        assert_eq!(super::model("claude-opus-4-6-thinking"), "Claude Opus 4.6 Thinking");
-        assert_eq!(super::model("claude-3-5-sonnet-20241022"), "Claude 3.5 Sonnet");
-        assert_eq!(super::model("gemini-3.8-flash-exp-a"), "Gemini 3.8 Flash Exp A");
+        assert_eq!(
+            super::model("claude-opus-4-6-thinking"),
+            "Claude Opus 4.6 Thinking"
+        );
+        assert_eq!(
+            super::model("claude-3-5-sonnet-20241022"),
+            "Claude 3.5 Sonnet"
+        );
+        assert_eq!(
+            super::model("gemini-3.8-flash-exp-a"),
+            "Gemini 3.8 Flash Exp A"
+        );
         assert_eq!(super::model("gpt-6.2-sol"), "GPT-6.2 Sol");
-        assert_eq!(super::model("deepseek-v4-flash-free"), "DeepSeek V4 Flash Free");
+        assert_eq!(
+            super::model("deepseek-v4-flash-free"),
+            "DeepSeek V4 Flash Free"
+        );
         assert_eq!(super::model("glm-5.2"), "GLM-5.2");
         assert_eq!(super::model("openrouter/grok-4.5"), "Grok 4.5");
     }

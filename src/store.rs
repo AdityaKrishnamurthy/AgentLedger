@@ -57,7 +57,7 @@ pub fn write_json<T: Serialize>(name: &str, value: &T) {
     if fs::create_dir_all(&d).is_err() {
         return;
     }
-    let tmp = d.join(format!("{name}.tmp"));
+    let tmp = d.join(format!("{name}.{}.tmp", std::process::id()));
     let Ok(file) = fs::File::create(&tmp) else {
         return;
     };

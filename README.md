@@ -3,8 +3,8 @@
 **A tiny, local-only desktop app for tracking AI coding agent sessions, tokens, disk usage, and estimated API cost.**
 
 - **Small & Fast** — A ~3 MB native Win32 executable with ~4 MB private memory usage while open.
-- **Quiet** — No background service, no tray icon, and no startup entry. Scans local logs only when opened or on `F5`.
-- **Private & Local** — Reads files on your disk only. No account, no telemetry, and no network requests. Never opens credential files (`auth.json`, `.credentials.json`, OAuth tables).
+- **Quiet** — No background service, no tray icon, and no startup entry. Scans when opened, on `F5`, and every minute while open. Use **Refresh** at the top right to rescan immediately. Turn off auto-refresh in Settings.
+- **Private & Local** — Usage scans and reports stay on your PC. No account or telemetry. Choosing **Check for updates** contacts GitHub. Installation requires a matching checksum in the release manifest. Never opens credential files (`auth.json`, `.credentials.json`, OAuth tables).
 
 ---
 
@@ -31,11 +31,11 @@ For Linux, use the [build and install instructions](#linux).
 
 Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/releases):
 
-- **Installer (`AgentLedger-Setup-1.4.1.exe`)** — Installs per-user under `%LOCALAPPDATA%\Programs\AgentLedger` (no admin rights needed), creates a Start Menu shortcut (and optional desktop shortcut), and registers in **Settings > Apps**.
+- **Installer (`AgentLedger-Setup-1.6.0.exe`)** — Installs per-user under `%LOCALAPPDATA%\Programs\AgentLedger` (no admin rights needed), creates a Start Menu shortcut (and optional desktop shortcut), and registers in **Settings > Apps**.
   - Re-running setup updates in place.
-  - Silent install: `AgentLedger-Setup-1.4.1.exe /S`
+  - Silent install: `AgentLedger-Setup-1.6.0.exe /S`
   - Uninstall: **Settings > Apps** or `agent-ledger.exe --uninstall`
-- **Portable (`agent-ledger-1.4.1-portable.exe`)** — Runs directly from any folder.
+- **Portable (`agent-ledger-1.6.0-portable.exe`)** — Runs directly from any folder.
 
 > **Note:** Binaries are not code-signed yet, so Windows SmartScreen may warn on first launch. Choose **More info > Run anyway**, or verify against `SHA256SUMS.txt`.
 
@@ -53,8 +53,9 @@ Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/rele
 | **OpenCode desktop and CLI** | `~/.local/share/opencode/opencode.db` | Yes | Reported when available, otherwise estimated | `opencode session delete` |
 | **Freebuff** | `~/.config/manicode/projects/*/chats/*` | Sessions & disk only | — | Recycle Bin / Trash |
 
-- Codex honors `CODEX_HOME`, Gemini and Antigravity honor `GEMINI_CLI_HOME` (the parent of `.gemini`), and OpenCode honors `XDG_DATA_HOME` and `OPENCODE_DB`. On Linux, Claude also honors `CLAUDE_CONFIG_DIR`.
-- Agents with no sessions in the selected range are hidden from the sidebar.
+- Codex honors `CODEX_HOME`, Gemini and Antigravity honor `GEMINI_CLI_HOME` (the parent of `.gemini`), and OpenCode honors `XDG_DATA_HOME` and `OPENCODE_DB`. Claude also honors `CLAUDE_CONFIG_DIR`.
+- Click agents to add or remove them from the selection. **All agents** resets it. **Google** groups Antigravity, Antigravity CLI, and Gemini CLI. Use **+** to expand and select individual providers. Turn on **Clients** in the lower left to show client filters. Turning it off clears the client filter. The list narrows the selected agents to a client such as T3 Code, the Codex app, or Codex CLI.
+- **Settings → Edit provider paths** opens `sources.json`. Use absolute paths with forward slashes, save, then press F5. Blank values keep defaults. Set `claude_home` to the directory containing projects, `gemini_home` to the .gemini directory, `antigravity_home` and `antigravity_cli_home` to directories containing conversations, `freebuff_projects` to the projects directory, `opencode_db` to the database file, and `t3_home` to the T3 data root containing userdata. `codex_home` adds a root containing sessions and archived_sessions alongside the default locations.
 - Agent Ledger counts a Codex session once across local and T3 Code history. OpenCode desktop and CLI use the same session store and appear together.
 - Client wrappers like **T3 Code** appear under **Clients**, so you can filter by either client or underlying agent.
 - **Accounting:** Claude Code messages are deduplicated per message and request ID (keeping the largest value per token kind, with advisor calls added on their own model). Antigravity protobuf usage in `steps` and `gen_metadata` is deduplicated by ID.
@@ -71,8 +72,10 @@ Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/rele
   3. Exact model matches in the LiteLLM price list cached by T3 Code
 
   The total combines OpenCode's recorded amounts (including documented free tiers) and list-price estimates for other usage. Models without a verified rate are marked unpriced. Estimates exclude subscription charges, tool fees, and request-specific pricing tiers when the logs omit them. The JSON report includes both cost subtotals and usage by client.
-- **Charts & tables** — Three chart views (tokens per day by agent, by token type, or running total **Progress**) plus sortable **Folders**, **Sessions**, and **Models** tables.
-- **Safe cleanup** — Delete selected sessions, all sessions in a folder, sessions older than 30 days, or empty sessions. Files go to the **Recycle Bin** on Windows or **Trash** on Linux (except OpenCode, which uses `opencode session delete`). Sessions written in the last 10 minutes are marked **Live** and protected. Close Antigravity before deleting its conversations.
+- **Charts & tables** — Four chart views (tokens per day by agent, by token type, running total **Progress**, or **Heatmap** with daily token totals) plus sortable **Folders**, **Sessions**, and **Models** tables.
+- **Comparison and pricing** — Cards compare tokens, cost, and sessions with the preceding equal-length period, except for All time. Coverage counts tokens with recorded or estimated prices.
+- **Session details and CSV** — Click a session title for per-model usage, costs and file paths. Use checkboxes to select sessions. CSV exports the filtered view, including private titles and folder paths.
+- **Safe cleanup** — Delete selected sessions, all sessions in a folder, sessions older than 30 days, or empty sessions. Review the confirmation before deleting. Cleanup affects whole sessions, including usage outside the date filter. Changed or active sessions are skipped. Files go to the **Recycle Bin** on Windows or **Trash** on Linux (except OpenCode, which uses `opencode session delete`). Sessions written in the last 10 minutes are marked **Live** and protected. Close Antigravity before deleting its conversations.
 - **Themes & rendering** — Midnight, Graphite, Light, and Sand themes with 6 accent presets or any custom color, DirectWrite on Windows, Pango on Linux, label caching, and eased scrolling.
 - **Share card export** — Export a 2400×1260 PNG (2× of 1200×630) and copy it to the clipboard, with remembered options for date range, agents, cost, and top models.
 - **Elevated relaunch (Windows)** — **Restart as administrator** in the gear menu relaunches via UAC when reading logs written by another account or elevated agent.
@@ -92,6 +95,7 @@ Download from [Releases](https://github.com/AdityaKrishnamurthy/AgentLedger/rele
 
 ```powershell
 agent-ledger --json --range 6m
+agent-ledger --csv sessions.csv --range 1w
 agent-ledger --card usage.png          # optional: --no-cost, --no-models
 ```
 

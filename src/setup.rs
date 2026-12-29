@@ -5,7 +5,10 @@
 //! - `%LOCALAPPDATA%\Programs\AgentLedger\agent-ledger.exe`
 //! - a Start Menu shortcut, and optionally one on the desktop
 //! - an entry under HKCU so Settings > Apps can remove it
-#![allow(dead_code, reason = "The app and the installer each use a different subset of this module.")]
+#![allow(
+    dead_code,
+    reason = "The app and the installer each use a different subset of this module."
+)]
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
@@ -16,12 +19,12 @@ use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::{
-    SHChangeNotify, SHGetKnownFolderPath, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_UserProgramFiles,
-    SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+    FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_UserProgramFiles, SHChangeNotify,
+    SHGetKnownFolderPath, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
 };
 
 pub const NAME: &str = "Agent Ledger";
@@ -44,7 +47,9 @@ fn known(id: &GUID) -> Option<PathBuf> {
             return None;
         }
         let len = (0..).take_while(|&i| *p.add(i) != 0).count();
-        let path = PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len)));
+        let path = PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(
+            p, len,
+        )));
         CoTaskMemFree(p as *const c_void);
         Some(path)
     }
@@ -120,7 +125,13 @@ pub fn create_shortcut(link: &Path, target: &Path, description: &str) -> Result<
     unsafe {
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         let mut obj: This = std::ptr::null_mut();
-        let hr = CoCreateInstance(&CLSID_SHELL_LINK, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_ISHELL_LINK_W, &mut obj);
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut obj,
+        );
         if hr < 0 || obj.is_null() {
             return Err(format!("couldn't create a shortcut (0x{hr:08X})"));
         }
@@ -152,12 +163,30 @@ pub fn create_shortcut(link: &Path, target: &Path, description: &str) -> Result<
 fn set_str(key: HKEY, name: &str, value: &str) {
     let n = wide(name);
     let v = wide(value);
-    unsafe { RegSetValueExW(key, n.as_ptr(), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32) };
+    unsafe {
+        RegSetValueExW(
+            key,
+            n.as_ptr(),
+            0,
+            REG_SZ,
+            v.as_ptr() as *const u8,
+            (v.len() * 2) as u32,
+        )
+    };
 }
 
 fn set_dword(key: HKEY, name: &str, value: u32) {
     let n = wide(name);
-    unsafe { RegSetValueExW(key, n.as_ptr(), 0, REG_DWORD, &value as *const u32 as *const u8, 4) };
+    unsafe {
+        RegSetValueExW(
+            key,
+            n.as_ptr(),
+            0,
+            REG_DWORD,
+            &value as *const u32 as *const u8,
+            4,
+        )
+    };
 }
 
 pub fn register(exe: &Path, version: &str, size_bytes: u64) -> Result<(), String> {
@@ -184,9 +213,19 @@ pub fn register(exe: &Path, version: &str, size_bytes: u64) -> Result<(), String
     set_str(key, "DisplayVersion", version);
     set_str(key, "Publisher", PUBLISHER);
     set_str(key, "DisplayIcon", &format!("{exe_s},0"));
-    set_str(key, "InstallLocation", &exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+    set_str(
+        key,
+        "InstallLocation",
+        &exe.parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
     set_str(key, "UninstallString", &format!("\"{exe_s}\" --uninstall"));
-    set_str(key, "QuietUninstallString", &format!("\"{exe_s}\" --uninstall --quiet"));
+    set_str(
+        key,
+        "QuietUninstallString",
+        &format!("\"{exe_s}\" --uninstall --quiet"),
+    );
     set_dword(key, "NoModify", 1);
     set_dword(key, "NoRepair", 1);
     set_dword(key, "EstimatedSize", (size_bytes / 1024) as u32);
@@ -197,7 +236,8 @@ pub fn register(exe: &Path, version: &str, size_bytes: u64) -> Result<(), String
 pub fn is_registered() -> bool {
     let k = wide(UNINSTALL_KEY);
     let mut key: HKEY = std::ptr::null_mut();
-    let ok = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, k.as_ptr(), 0, KEY_READ, &mut key) } == ERROR_SUCCESS;
+    let ok = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, k.as_ptr(), 0, KEY_READ, &mut key) }
+        == ERROR_SUCCESS;
     if ok {
         unsafe { RegCloseKey(key) };
     }
@@ -212,7 +252,14 @@ pub fn unregister() {
 }
 
 pub fn refresh_shell() {
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()) };
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
 }
 
 // ---- Uninstall, run by the installed app as `agent-ledger.exe --uninstall [--quiet]`.
@@ -226,7 +273,12 @@ pub fn uninstall(quiet: bool, data: &Path) {
         let c = wide(NAME);
         unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags) == IDYES }
     };
-    if !quiet && !ask("Remove Agent Ledger from this PC?\n\nYour agents' session files are not touched.", MB_YESNO | MB_ICONQUESTION) {
+    if !quiet
+        && !ask(
+            "Remove Agent Ledger from this PC?\n\nYour agents' session files are not touched.",
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    {
         return;
     }
     for link in [start_menu_link(), desktop_link()].into_iter().flatten() {
@@ -236,7 +288,10 @@ pub fn uninstall(quiet: bool, data: &Path) {
     if !quiet
         && data.exists()
         && ask(
-            &format!("Also delete Agent Ledger's cache and settings?\n\n{}", data.display()),
+            &format!(
+                "Also delete Agent Ledger's cache and settings?\n\n{}",
+                data.display()
+            ),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
         )
     {
@@ -246,25 +301,39 @@ pub fn uninstall(quiet: bool, data: &Path) {
     // A running exe can't delete itself, so a hidden cmd removes the folder
     // once this process has exited. Only ever the install folder.
     let dir = install_dir();
-    let me = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let me = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
     if me.as_deref().map(|m| same_dir(m, &dir)).unwrap_or(false) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("cmd.exe")
-            .raw_arg(format!("/d /c ping -n 3 127.0.0.1 >nul & rd /s /q \"{}\"", dir.display()))
+            .raw_arg(format!(
+                "/d /c ping -n 3 127.0.0.1 >nul & rd /s /q \"{}\"",
+                dir.display()
+            ))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     if !quiet {
         let t = wide("Agent Ledger was removed.");
         let c = wide(NAME);
-        unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONINFORMATION) };
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                t.as_ptr(),
+                c.as_ptr(),
+                MB_ICONINFORMATION,
+            )
+        };
     }
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
-        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => a
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy()),
     }
 }

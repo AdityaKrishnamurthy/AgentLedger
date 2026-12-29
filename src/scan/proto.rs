@@ -99,7 +99,9 @@ mod tests {
     #[test]
     fn reads_ints_strings_and_nested_messages() {
         // {1: 150, 2: "hi", 3: {1: 7}}
-        let b = [0x08, 0x96, 0x01, 0x12, 0x02, b'h', b'i', 0x1a, 0x02, 0x08, 0x07];
+        let b = [
+            0x08, 0x96, 0x01, 0x12, 0x02, b'h', b'i', 0x1a, 0x02, 0x08, 0x07,
+        ];
         let m = Msg::parse(&b).unwrap();
         assert_eq!(m.int(1), 150);
         assert_eq!(m.text(2), Some("hi"));

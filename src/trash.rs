@@ -56,7 +56,7 @@ pub fn recycle(paths: &[PathBuf]) -> Result<(), String> {
 
 /// Deletes an OpenCode session through OpenCode's own CLI, so it keeps its
 /// tables (messages, parts, sub-sessions) consistent.
-pub fn opencode_delete(id: &str) -> Result<(), String> {
+pub fn opencode_delete(id: &str, database: &std::path::Path) -> Result<(), String> {
     if id.is_empty()
         || !id
             .chars()
@@ -65,6 +65,7 @@ pub fn opencode_delete(id: &str) -> Result<(), String> {
         return Err(format!("Unexpected OpenCode session id: {id}"));
     }
     let out = opencode_command(id)
+        .env("OPENCODE_DB", database)
         .output()
         .map_err(|e| format!("Couldn't run OpenCode: {e}"))?;
     if out.status.success() {
@@ -105,7 +106,7 @@ fn opencode_command(id: &str) -> std::process::Command {
 mod tests {
     #[test]
     fn refuses_odd_opencode_ids() {
-        assert!(super::opencode_delete("ses_1 & del x").is_err());
-        assert!(super::opencode_delete("").is_err());
+        assert!(super::opencode_delete("ses_1 & del x", "test.db".as_ref()).is_err());
+        assert!(super::opencode_delete("", "test.db".as_ref()).is_err());
     }
 }

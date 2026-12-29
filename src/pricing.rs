@@ -191,7 +191,9 @@ pub fn normalize(model: &str) -> String {
     for _ in 0..2 {
         if let Some(i) = m.rfind('-') {
             let tail = &m[i + 1..];
-            if (tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit())) || tail.starts_with("v1") {
+            if (tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()))
+                || tail.starts_with("v1")
+            {
                 m.truncate(i);
             }
         }
@@ -239,7 +241,10 @@ fn canonical_base(m: &str) -> &str {
 
 impl Pricing {
     pub fn load(home: &Path, models: &BTreeSet<&str>) -> Pricing {
-        let mut p = Pricing { sources: vec!["built-in"], ..Default::default() };
+        let mut p = Pricing {
+            sources: vec!["built-in"],
+            ..Default::default()
+        };
         if let Some(map) = crate::store::read_json::<HashMap<String, Override>>("prices.json") {
             for (k, o) in map {
                 let mut pr = Price::mtok(o.input, o.output, o.cache_read.unwrap_or(o.input * 0.1));
@@ -259,11 +264,15 @@ impl Pricing {
             wanted.insert(n);
             wanted.insert(b);
         }
-        let lite_path = home.join(".t3").join("userdata").join("usage-model-rates.json");
+        let lite_path = home
+            .join(".t3")
+            .join("userdata")
+            .join("usage-model-rates.json");
         if let Ok(text) = std::fs::read_to_string(&lite_path) {
             if let Ok(doc) = serde_json::from_str::<LiteDoc>(&text) {
                 for (key, e) in doc.document {
-                    let (Some(i), Some(o)) = (e.input_cost_per_token, e.output_cost_per_token) else {
+                    let (Some(i), Some(o)) = (e.input_cost_per_token, e.output_cost_per_token)
+                    else {
                         continue;
                     };
                     if key.contains('/')
@@ -347,7 +356,6 @@ impl Pricing {
         }
         Some(price.cost(u))
     }
-
 }
 
 #[cfg(test)]
@@ -356,10 +364,16 @@ mod tests {
 
     #[test]
     fn normalizes_vendor_spellings() {
-        assert_eq!(normalize("us.anthropic.claude-opus-5-5[1m]"), "claude-opus-5-5");
+        assert_eq!(
+            normalize("us.anthropic.claude-opus-5-5[1m]"),
+            "claude-opus-5-5"
+        );
         assert_eq!(normalize("claude-opus-4-5-20251101"), "claude-opus-4-5");
         assert_eq!(normalize("openai/GPT-5"), "gpt-5");
-        assert_eq!(normalize("anthropic.claude-opus-4-5-20251101-v1:0"), "claude-opus-4-5");
+        assert_eq!(
+            normalize("anthropic.claude-opus-4-5-20251101-v1:0"),
+            "claude-opus-4-5"
+        );
     }
 
     #[test]
@@ -386,7 +400,14 @@ mod tests {
         assert!((opus55.input * 1e6 - 4.0).abs() < 1e-9);
         let opus5 = p.price("claude-opus-5").unwrap();
         assert!((opus5.input * 1e6 - 5.0).abs() < 1e-9);
-        let u = Usage { input: 1_000_000, output: 1_000_000, cache_read: 1_000_000, cache_write: 1_000_000, cache_write_1h: 1_000_000, reasoning: 0 };
+        let u = Usage {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 1_000_000,
+            cache_write: 1_000_000,
+            cache_write_1h: 1_000_000,
+            reasoning: 0,
+        };
         // 4 + 20 + 0.20 + 5 (1.25x) + 8 (2x)
         assert!((opus55.cost(&u) - 37.2).abs() < 1e-6);
         assert!(p.price("totally-unknown-model").is_none());
@@ -400,13 +421,22 @@ mod tests {
     fn recognizes_effort_tier_and_channel_variants_and_free_models() {
         let p = Pricing::default();
         let dec = crate::time::parse_ymd("2026-12-26").unwrap();
-        let one_m = Usage { input: 1_000_000, ..Default::default() };
+        let one_m = Usage {
+            input: 1_000_000,
+            ..Default::default()
+        };
         assert!((p.cost("gemini-3.8-flash-n", dec, &one_m).unwrap() - 0.75).abs() < 1e-9);
         assert!((p.cost("gemini-3.8-flash-exp-a", dec, &one_m).unwrap() - 0.75).abs() < 1e-9);
         assert!((p.cost("gemini-3.7-flash-exp-b", dec, &one_m).unwrap() - 0.75).abs() < 1e-9);
         assert!((p.cost("gemini-4-helium", dec, &one_m).unwrap() - 1.50).abs() < 1e-9);
         assert!((p.cost("gemini-4-neon-h", dec, &one_m).unwrap() - 3.00).abs() < 1e-9);
-        assert!((p.cost("gemini-4-hydrogen-tiered-high", dec, &one_m).unwrap() - 1.50).abs() < 1e-9);
+        assert!(
+            (p.cost("gemini-4-hydrogen-tiered-high", dec, &one_m)
+                .unwrap()
+                - 1.50)
+                .abs()
+                < 1e-9
+        );
         assert!((p.cost("claude-opus-5-5-medium", dec, &one_m).unwrap() - 4.00).abs() < 1e-9);
         assert!((p.cost("deepseek-v4.1-flash-free", dec, &one_m).unwrap() - 0.0).abs() < 1e-9);
     }

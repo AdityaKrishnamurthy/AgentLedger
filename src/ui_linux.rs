@@ -36,7 +36,8 @@ impl App {
 
     pub(super) fn layout_edits(&self) {
         let p = &self.platform;
-        let hide = self.export_open
+        let hide = self.detail.is_some()
+            || self.export_open
             || self
                 .menu
                 .as_ref()
@@ -73,7 +74,7 @@ impl App {
     }
 
     pub(super) fn start_scan(&mut self) {
-        if self.scanning {
+        if self.scanning || self.confirming {
             return;
         }
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -229,6 +230,13 @@ impl App {
             .window
             .focused_widget()
             .is_some_and(|widget| widget.is::<gtk::Entry>());
+        if self.detail.is_some() {
+            if event.keyval() == key::Escape {
+                self.detail = None;
+                self.invalidate();
+            }
+            return (Deferred::Nothing, Propagation::Stop);
+        }
         match event.keyval() {
             key::F5 => self.start_scan(),
             key::Escape if self.export_open => {
@@ -311,9 +319,7 @@ fn run_deferred(window: &gtk::Window, deferred: Deferred) {
             dialog.set_default_response(gtk::ResponseType::Cancel);
             let response = dialog.run();
             dialog.close();
-            if response == gtk::ResponseType::Ok {
-                with_app(|app| app.delete(ids));
-            }
+            with_app(|app| app.finish_confirmation(ids, response == gtk::ResponseType::Ok));
         }
         Deferred::CustomAccent => {
             let dialog = gtk::ColorChooserDialog::new(Some("Custom accent"), Some(window));
@@ -336,6 +342,25 @@ fn run_deferred(window: &gtk::Window, deferred: Deferred) {
                     app.apply_theme();
                 });
             }
+        }
+        Deferred::Csv => {
+            let dialog = gtk::FileChooserDialog::new(
+                Some("Export filtered sessions"),
+                Some(window),
+                gtk::FileChooserAction::Save,
+            );
+            dialog.add_buttons(&[
+                ("Cancel", gtk::ResponseType::Cancel),
+                ("Save", gtk::ResponseType::Accept),
+            ]);
+            dialog.set_current_name("agent-sessions.csv");
+            dialog.set_do_overwrite_confirmation(true);
+            if dialog.run() == gtk::ResponseType::Accept {
+                if let Some(path) = dialog.filename() {
+                    with_app(|app| app.save_csv(&path));
+                }
+            }
+            dialog.close();
         }
         Deferred::Export => {
             let dialog = gtk::FileChooserDialog::new(
@@ -434,7 +459,7 @@ fn connect_input(window: &gtk::Window, area: &gtk::DrawingArea) {
             _ => return Propagation::Proceed,
         };
         with_app(|app| {
-            if !app.export_open {
+            if !app.export_open && app.detail.is_none() {
                 if app.menu.take().is_some() {
                     app.invalidate();
                 }
@@ -564,6 +589,10 @@ pub fn run() {
     window.show_all();
     area.grab_focus();
     with_app(App::start_scan);
+    glib::timeout_add_local(Duration::from_secs(60), || {
+        with_app(App::auto_scan);
+        ControlFlow::Continue
+    });
     gtk::main();
     APP.with(|slot| slot.borrow_mut().take());
 }

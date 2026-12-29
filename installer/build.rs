@@ -16,20 +16,29 @@ fn main() {
     println!("cargo:rerun-if-changed={}", app.display());
     println!("cargo:rerun-if-changed=../Cargo.toml");
     if !app.exists() {
-        panic!("{} is missing: run `cargo build --release -p agent-ledger` first", app.display());
+        panic!(
+            "{} is missing: run `cargo build --release -p agent-ledger` first",
+            app.display()
+        );
     }
     // The installer reports the app's version, not its own.
     let toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let version = toml
         .lines()
-        .find_map(|l| l.strip_prefix("version = \"").and_then(|v| v.strip_suffix('"')))
+        .find_map(|l| {
+            l.strip_prefix("version = \"")
+                .and_then(|v| v.strip_suffix('"'))
+        })
         .expect("version in Cargo.toml");
     println!("cargo:rustc-env=APP_VERSION={version}");
     println!("cargo:rustc-env=APP_EXE={}", app.display());
 
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", root.join("app.manifest").display());
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            root.join("app.manifest").display()
+        );
         let res = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("icon.res");
         winres::write_icon_res(&res);
         println!("cargo:rustc-link-arg-bins={}", res.display());

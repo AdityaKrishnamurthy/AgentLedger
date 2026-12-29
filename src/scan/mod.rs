@@ -75,9 +75,35 @@ fn agent_home(variable: &str, fallback: PathBuf) -> PathBuf {
         .unwrap_or(fallback)
 }
 
+pub const SOURCES: &str = "sources.json";
+pub fn source(key: &str) -> Option<PathBuf> {
+    let map = store::read_json::<HashMap<String, String>>(SOURCES)?;
+    map.get(key).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+pub fn source_file() -> std::io::Result<PathBuf> {
+    let path = store::file_path(SOURCES);
+    if !path.exists() {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let file = fs::File::create_new(&path)?;
+        serde_json::to_writer_pretty(
+            file,
+            &serde_json::json!({
+                "claude_home":"","codex_home":"","gemini_home":"","antigravity_home":"",
+                "antigravity_cli_home":"","opencode_db":"","freebuff_projects":"","t3_home":""
+            }),
+        )?;
+    }
+    Ok(path)
+}
+fn valid_id(id: &str) -> bool {
+    let mut parts = Path::new(id).components();
+    matches!(parts.next(),Some(std::path::Component::Normal(name)) if name==id)
+        && parts.next().is_none()
+        && !id.contains(['\\', '/', ':'])
+}
 fn gemini_dir(home: &Path) -> PathBuf {
     let home = agent_home("GEMINI_CLI_HOME", home.to_path_buf());
-    home.join(".gemini")
+    source("gemini_home").unwrap_or_else(|| home.join(".gemini"))
 }
 
 pub fn stamp_of(files: &[PathBuf]) -> Stamp {
@@ -189,6 +215,7 @@ pub fn par_map<T: Sync, R: Send + Sync>(items: &[T], f: impl Fn(&T) -> R + Sync)
 #[derive(Deserialize)]
 struct CacheFile {
     version: u32,
+    zone: String,
     entries: Vec<CacheEntry>,
 }
 
@@ -202,6 +229,7 @@ struct CacheEntry {
 #[derive(Serialize)]
 struct CacheFileOut<'a> {
     version: u32,
+    zone: String,
     entries: Vec<CacheEntryOut<'a>>,
 }
 
@@ -212,20 +240,42 @@ struct CacheEntryOut<'a> {
     session: Option<&'a Session>,
 }
 
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 6;
 
 pub fn scan_all() -> ScanResult {
+    scan_refresh(&[])
+}
+
+// A delete must not rely on cached file identities or cached sidecar lists.
+pub fn scan_refresh(targets: &[Session]) -> ScanResult {
+    let recheck: std::collections::HashSet<_> =
+        targets.iter().flat_map(|s| s.paths.iter()).collect();
     let started = Instant::now();
     let home = home();
     let mut notes = Vec::new();
+    if store::file_path(SOURCES).exists() {
+        match store::read_json::<HashMap<String, String>>(SOURCES) {
+            None => notes.push("Invalid sources.json. Using default locations.".into()),
+            Some(m) => {
+                for (key, value) in m {
+                    if !value.is_empty()
+                        && (!Path::new(&value).is_absolute() || !Path::new(&value).exists())
+                    {
+                        notes.push(format!("Check the path for {key} in sources.json"));
+                    }
+                }
+            }
+        }
+    }
 
     let mut jobs = Vec::new();
     claude::jobs(&home, &mut jobs);
     codex::jobs(&home, &mut jobs);
     gemini::jobs(&home, &mut jobs);
 
+    let zone = crate::time::zone_key();
     let mut cached: HashMap<String, CacheEntry> = store::read_json::<CacheFile>("cache.json")
-        .filter(|c| c.version == CACHE_VERSION)
+        .filter(|c| c.version == CACHE_VERSION && c.zone == zone)
         .map(|c| c.entries.into_iter().map(|e| (e.key.clone(), e)).collect())
         .unwrap_or_default();
 
@@ -236,7 +286,7 @@ pub fn scan_all() -> ScanResult {
     for job in jobs {
         let key = job.key.to_string_lossy().into_owned();
         match cached.remove(&key) {
-            Some(e) if e.stamp == job.stamp => {
+            Some(e) if e.stamp == job.stamp && !recheck.contains(&job.key) => {
                 let idx = e.session.map(|s| {
                     sessions.push(s);
                     sessions.len() - 1
@@ -266,6 +316,7 @@ pub fn scan_all() -> ScanResult {
 
     let out = CacheFileOut {
         version: CACHE_VERSION,
+        zone,
         entries: keys
             .iter()
             .map(|(k, st, i)| CacheEntryOut {
@@ -296,7 +347,9 @@ pub fn scan_all() -> ScanResult {
     drop(models);
     for s in &mut sessions {
         for b in &mut s.buckets {
-            b.cost = b.reported_cost.or_else(|| pricing.cost(&b.model, b.day, &b.usage));
+            b.cost = b
+                .reported_cost
+                .or_else(|| pricing.cost(&b.model, b.day, &b.usage));
         }
     }
 
